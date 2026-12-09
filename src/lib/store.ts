@@ -47,6 +47,7 @@ type Match = {
 };
 type State = { profiles: Profile[]; spaces: Space[]; rooms: Room[]; members: Member[]; swipes: Vote[]; history: History[]; matches: Match[] };
 const day = 86_400_000;
+const ROUND_DECK_LIMIT = 60;
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const newCode = () => Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join("");
 const messages: Record<string, [number, string]> = {
@@ -87,40 +88,64 @@ async function localTransaction<T>(fn: (s: DevState) => T): Promise<T> {
 }
 export async function localCookieKey() { return localTransaction(s => s.cookieKey); }
 
-function orderDeck(s: State, r: Room, ids: number[]) {
-  const matchedBefore = new Set<number>();
-  const pairHistory = new Set<number>();
+function orderDeck(s: State, r: Room, ids: number[], itemsById: ReadonlyMap<number, CatalogItem>) {
+  const firstMatchedRound = new Map<number, number>();
   for (const match of s.matches) {
-    if (match.room_id === r.id) {
-      if (match.round_number < r.current_round) matchedBefore.add(match.media_id);
-    } else if (r.pair_space_id && match.pair_space_id === r.pair_space_id) {
-      matchedBefore.add(match.media_id);
-      pairHistory.add(match.media_id);
-    }
+    const round = match.room_id === r.id ? match.round_number
+      : r.pair_space_id && match.pair_space_id === r.pair_space_id ? 0 : Infinity;
+    const previous = firstMatchedRound.get(match.media_id) ?? Infinity;
+    if (round < previous) firstMatchedRound.set(match.media_id, round);
   }
 
-  const tier = (id: number) => Number(matchedBefore.has(id));
-  if (r.current_round === 1) return ids.sort((a, b) => tier(a) - tier(b) || a - b);
+  const candidates = ids.map(id => {
+    const rating = itemsById.get(id)?.voteAverage ?? 0;
+    return { id, weight: rating >= 7.4 ? 0.55 : rating >= 6.6 ? 0.8 : 1.15 };
+  });
+  function rank({ id, weight }: typeof candidates[number], round: number) {
+    const hash = createHash("sha256").update(`${r.id}:${round}:${id}`).digest("hex");
+    const score = ((Number.parseInt(hash.slice(0, 8), 16) + 1) / 2 ** 32) * weight;
+    return { id, tier: Number((firstMatchedRound.get(id) ?? Infinity) < round), hash, score };
+  }
+  function compare(a: ReturnType<typeof rank>, b: ReturnType<typeof rank>) {
+    return a.tier - b.tier || a.score - b.score || a.hash.localeCompare(b.hash) || a.id - b.id;
+  }
 
-  const ranked = ids.map(id => ({ id, tier: tier(id), hash: createHash("sha256").update(`${r.id}:${r.current_round}:${id}`).digest("hex") }));
-  ranked.sort((a, b) => a.tier - b.tier || a.hash.localeCompare(b.hash) || a.id - b.id);
-  const roundOneHead = ids.reduce<number | undefined>((head, id) => {
-    if (head === undefined || (Number(pairHistory.has(id)) - Number(pairHistory.has(head)) || id - head) < 0) return id;
-    return head;
-  }, undefined);
-  // Keep a new opening card when the first tier has another eligible title.
+  function openedRound(id: number, round: number) {
+    let invert = false;
+    while (round >= 1) {
+      let first: ReturnType<typeof rank> | undefined;
+      let second: ReturnType<typeof rank> | undefined;
+      for (const candidate of candidates) {
+        const entry = rank(candidate, round);
+        if (entry.tier !== 0) continue;
+        if (!first || compare(entry, first) < 0) [first, second] = [entry, first];
+        else if (!second || compare(entry, second) < 0) second = entry;
+      }
+      if (id === first?.id) {
+        if (round === 1 || !second) return !invert;
+        // The first-ranked card opened this round only if it did not open the preceding round.
+        invert = !invert;
+      } else if (first && id === second?.id && round > 1) {
+        // The runner-up opened this round only if the first-ranked card just opened the preceding round.
+        id = first.id;
+      } else return invert;
+      round--;
+    }
+    return invert;
+  }
+
+  const ranked = candidates.map(candidate => rank(candidate, r.current_round)).sort(compare);
   const [first, second] = ranked;
-  if (first && second && first.id === roundOneHead && first.tier === second.tier) {
+  if (r.current_round > 1 && first?.tier === 0 && second?.tier === 0 && openedRound(first.id, r.current_round - 1)) {
     [ranked[0], ranked[1]] = [second, first];
   }
   return ranked.map(({ id }) => id);
 }
 
-function deckIds(s: State, r: Room) {
-  const ids = catalog.filter(c => (r.media_format === "both" || c.mediaType === r.media_format) &&
+function deckIds(r: Room) {
+  return catalog.filter(c => (r.media_format === "both" || c.mediaType === r.media_format) &&
     c.providers.some(id => r.selected_providers.includes(id)) && (!r.selected_mood || c.moodTags.includes(r.selected_mood)) &&
     (!r.prefer_short_runtime || c.runtimeMinutes < 100)).map(c => c.id);
-  return orderDeck(s, r, ids);
 }
 
 function roomWatched(s: State, r: Room) {
@@ -197,7 +222,7 @@ function localCommand(s: State, g: string, a: Action, code: string, b: Body, ops
     };
     s.rooms.push(r);
     s.members.push({ room_id: r.id, guest_id: g, display_name: profile.nickname ?? "Kurucu", role: "host", joined_at: now });
-    r.ordered_deck_ids = deckIds(s, r);
+    r.ordered_deck_ids = deckIds(r);
   }
   const room = r ?? fail("room_missing");
   const members = s.members.filter(m => m.room_id === room.id);
@@ -224,7 +249,7 @@ function localCommand(s: State, g: string, a: Action, code: string, b: Body, ops
     room.selected_mood = b.selectedMood === undefined ? room.selected_mood : b.selectedMood;
     room.media_format = b.mediaFormat ?? room.media_format;
     room.prefer_short_runtime = b.preferShortRuntime ?? room.prefer_short_runtime;
-    room.ordered_deck_ids = deckIds(s, room);
+    room.ordered_deck_ids = deckIds(room);
   }
   if (a === "swipe") {
     const matchedIds = new Set<string>();
@@ -273,6 +298,12 @@ function projectResponse(s: State, p: Profile, r: Room, items: CatalogItem[], st
       matchedAt: m.matched_at, voterCount: m.voter_count, totalMembers: m.total_members, isShortlisted: m.is_shortlisted, isWatchedTogether: m.is_watched_together
     })) : [];
   const watched = self ? roomWatched(s, r) : new Set<number>();
+  const orderedIds = self ? orderDeck(s, r, r.ordered_deck_ids.filter(id => byId.has(id) && !watched.has(id)), byId) : [];
+  const swipedSet = new Set(mine.map(v => v.media_id));
+  const baseSlice = orderedIds.slice(0, ROUND_DECK_LIMIT);
+  const baseSet = new Set(baseSlice);
+  const extraSwiped = [...swipedSet].filter(id => !watched.has(id) && !baseSet.has(id) && byId.has(id));
+  const roundIds = [...baseSlice.slice(0, Math.max(0, ROUND_DECK_LIMIT - extraSwiped.length)), ...extraSwiped];
   const room: RoomSnapshot = {
     id: self ? r.id : r.code, code: r.code, pairSpaceId: pair?.id ?? null, pairLabel: pair?.display_label ?? null,
     pairHistoryLinkedCount: matches.filter(m => m.roomId !== r.id).length, mediaFormat: r.media_format, selectedProviders: r.selected_providers,
@@ -282,8 +313,8 @@ function projectResponse(s: State, p: Profile, r: Room, items: CatalogItem[], st
       guestId: self ? m.guest_id : m.role, role: m.role, joinedAt: m.joined_at, displayName: m.display_name,
       isSelf: m === self, swipedCount: votes.filter(v => v.guest_id === m.guest_id).length
     })),
-    deck: self ? orderDeck(s, r, r.ordered_deck_ids.filter(id => !watched.has(id))).map(id => byId.get(id)!) : [],
-    mySwipedIds: mine.map(v => v.media_id), myLikedIds: mine.filter(v => v.decision === "like").map(v => v.media_id), watchedMediaIds: [...watched],
+    deck: Array.from(roundIds).flatMap(id => byId.get(id) ?? []),
+    mySwipedIds: [...swipedSet], myLikedIds: mine.filter(v => v.decision === "like").map(v => v.media_id), watchedMediaIds: [...watched],
     activeMatch: matches.find(m => m.roomId === r.id && m.roundNumber === r.current_round) ?? null,
     shortlist: matches.filter(m => m.isShortlisted), previousMatches: matches.filter(m => m.roomId !== r.id || m.roundNumber !== r.current_round),
     lastActivityAt: r.last_activity_at, storageMode
@@ -293,14 +324,14 @@ function projectResponse(s: State, p: Profile, r: Room, items: CatalogItem[], st
 
 type CatalogRow = {
   id: number; tmdb_id: number; media_type: CatalogItem["mediaType"]; title_tr: string; original_title?: string; overview_tr: string;
-  release_year: number; runtime_minutes: number; vote_average: number; normalized_genres: string[]; mood_tags: MoodId[]; tr_flatrate_providers: ProviderId[];
+  release_year: number | null; runtime_minutes: number | null; vote_average: number; normalized_genres: string[]; mood_tags: MoodId[]; tr_flatrate_providers: ProviderId[];
   provider_meta: CatalogItem["providerMeta"]; poster_theme: CatalogItem["posterTheme"]; poster_path: string | null;
   trailer_yt_key?: string | null;
 };
 function fromRow(c: CatalogRow): CatalogItem {
   return {
     id: c.id, tmdbId: c.tmdb_id, mediaType: c.media_type, titleTr: c.title_tr, originalTitle: c.original_title, overviewTr: c.overview_tr,
-    releaseYear: c.release_year, runtimeMinutes: c.runtime_minutes, voteAverage: c.vote_average, normalizedGenres: c.normalized_genres,
+    releaseYear: c.release_year ?? 0, runtimeMinutes: c.runtime_minutes ?? 0, voteAverage: c.vote_average, normalizedGenres: c.normalized_genres,
     moodTags: c.mood_tags, providers: c.tr_flatrate_providers, providerMeta: c.provider_meta, posterTheme: c.poster_theme,
     posterUrl: c.poster_path ? "https://image.tmdb.org/t/p/w500" + c.poster_path : null, trailerYtKey: c.trailer_yt_key ?? null
   };

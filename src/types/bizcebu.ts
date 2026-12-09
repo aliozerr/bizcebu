@@ -90,8 +90,8 @@ export const MOOD_OPTIONS: readonly { id: MoodId; label: string }[] = [
 ] as const;
 
 export interface ProviderMeta {
-  source: "tmdb_watch_providers" | "manual_verified" | "candidate_network";
-  accessType: "flatrate" | "limited_curated";
+  source: "tmdb_watch_providers" | "tmdb_flatrate" | "manual_verified" | "candidate_network";
+  accessType: "flatrate" | "verified_tmdb" | "limited_curated";
   verifiedAt: string;
   titleUrl?: string;
 }

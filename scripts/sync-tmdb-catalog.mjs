@@ -1,4 +1,4 @@
-// TMDB TR katalog senkronizasyonu (32 kuratörlü tohum + 7 TR platformundan doğrulanmış yapımlar)
+// TMDB TR katalog senkronizasyonu
 // Çalıştırma: node --env-file=.env.local scripts/sync-tmdb-catalog.mjs
 import { setTimeout as delay } from "node:timers/promises";
 import { createClient } from "@supabase/supabase-js";
@@ -17,17 +17,29 @@ const db = createClient(SUPABASE_URL, SUPABASE_KEY, {
 });
 
 const TODAY = new Date().toISOString().slice(0, 10);
+const CONCURRENCY = 8;
+const BATCH_SIZE = 150;
+const READ_PAGE_SIZE = 500;
+const DETAIL_PARAMS = { append_to_response: "videos", include_video_language: "tr,en" };
+const CATALOG_COLUMNS = "id, tmdb_id, media_type, poster_path, tr_flatrate_providers, provider_meta";
+const table = () => db.from("tr_media_catalog");
 
-// Gün 1-2 denetimiyle doğrulanan TMDB TR flatrate provider ID'leri
+// Keşif ayarları: [popüler sayfa sayısı, puana göre sayfa sayısı, en az oy].
 const TR_PROVIDERS = {
-  netflix: { id: 8, accessType: "verified_tmdb", perType: 12 },
-  prime: { id: 119, accessType: "verified_tmdb", perType: 12 },
-  disney: { id: 337, accessType: "verified_tmdb", perType: 12 },
-  max: { id: 1899, accessType: "verified_tmdb", perType: 12 },
-  mubi: { id: 11, accessType: "verified_tmdb", perType: 10 },
-  tod: { id: 1826, accessType: "verified_tmdb", perType: 8 },
-  tabii: { id: 2235, accessType: "limited_curated", perType: 6 },
+  netflix: { id: 8, accessType: "verified_tmdb", movie: [6, 4, 150], tv: [5, 3, 100] },
+  prime: { id: 119, accessType: "verified_tmdb", movie: [4, 3, 100], tv: [3, 2, 60] },
+  disney: { id: 337, accessType: "verified_tmdb", movie: [5, 3, 120], tv: [4, 2, 60] },
+  max: { id: 1899, accessType: "verified_tmdb", movie: [4, 3, 100], tv: [3, 2, 60] },
+  mubi: { id: 11, accessType: "verified_tmdb", movie: [4, 3, 40], tv: [1, 0, 15] },
+  tod: { id: 1826, accessType: "verified_tmdb", movie: [3, 2, 30], tv: [2, 0, 10] },
+  tabii: { id: 2235, accessType: "limited_curated", movie: [2, 0, 1], tv: [2, 0, 1] },
 };
+const NETWORK_SEEDS = {
+  gain: { name: /gain/i, ids: [125412, 115597, 136718, 122632] },
+  tabii: { name: /tabii/i, ids: [280030, 226090, 236079, 225970] },
+};
+const CANDIDATE = { source: "candidate_network", accessType: "limited_curated", verifiedAt: "" };
+const mediaKey = (mediaType, id) => `${mediaType}:${id}`;
 
 const GENRE_TR = {
   28: "Aksiyon", 12: "Macera", 16: "Animasyon", 35: "Komedi", 80: "Polisiye",
@@ -61,205 +73,317 @@ function deriveMoods(genreIds) {
 }
 
 function firstSentence(text) {
-  const cleaned = (text || "").replace(/\s+/g, " ").trim();
-  if (!cleaned) return "";
-  const m = cleaned.match(/^.{25,210}?[.!?](?=\s|$)/);
-  return m ? m[0] : cleaned.slice(0, 210);
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  const sentence = cleaned.match(/^.{25,220}?[.!?…](?=\s|$)/u)?.[0];
+  if (sentence) return sentence;
+  if (cleaned.length <= 220) return cleaned;
+  const prefix = cleaned.slice(0, 219);
+  const wholeWords = prefix.replace(/\s+\S*$/u, "").trimEnd();
+  return (wholeWords.length >= 25 ? wholeWords : prefix) + "…";
 }
 
-async function tmdb(path, params = {}) {
+const hasOverview = (text) => typeof text === "string" && text.replace(/\s+/g, " ").trim().length >= 25;
+const hasPoster = (path) => typeof path === "string" && /^\/[^/\s]+$/u.test(path);
+
+let nextRequestAt = 0;
+let rateLimitedUntil = 0;
+
+async function tmdb(path, params = {}, { allowMissing = false } = {}) {
   const url = new URL("https://api.themoviedb.org/3/" + path);
   url.search = new URLSearchParams({ api_key: TMDB_KEY, language: "tr-TR", ...params });
   for (let attempt = 0; attempt < 4; attempt++) {
-    const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    let wait = Math.max(nextRequestAt, rateLimitedUntil) - Date.now();
+    while (wait > 0) {
+      await delay(wait);
+      wait = Math.max(nextRequestAt, rateLimitedUntil) - Date.now();
+    }
+    nextRequestAt = Date.now() + 30;
+
+    let res;
+    try {
+      res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    } catch (err) {
+      if (attempt === 3) throw new Error(`TMDB ${path}: ${err.message}`);
+      await delay(1000 * 2 ** attempt);
+      continue;
+    }
     if (res.ok) return res.json();
+    await res.body?.cancel();
+    if (res.status === 404 && allowMissing) return null;
     if ((res.status !== 429 && res.status < 500) || attempt === 3) {
       throw new Error(`TMDB ${path} HTTP ${res.status}`);
     }
-    await delay(Math.max(1, Number(res.headers.get("retry-after")) || 2 ** attempt) * 1000);
+    const retryAfter = res.headers.get("retry-after");
+    const retryMs = (Number(retryAfter) || 2 ** attempt) * 1000;
+    if (res.status === 429) {
+      rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + retryMs, Date.parse(retryAfter) || 0);
+    } else {
+      await delay(retryMs);
+    }
   }
 }
 
-function extractYoutubeKey(videos) {
-  const list = videos?.results ?? [];
-  const yt = list.find((v) => v.site === "YouTube" && v.type === "Trailer" && v.official)
-    ?? list.find((v) => v.site === "YouTube" && v.type === "Trailer")
-    ?? list.find((v) => v.site === "YouTube");
-  return yt?.key ? String(yt.key).slice(0, 24) : null;
+async function mapConcurrent(items, task) {
+  const results = [];
+  const queue = items.entries();
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, async () => {
+    for (const [index, item] of queue) results[index] = await task(item);
+  }));
+  return results;
 }
 
-function extractRuntime(mediaType, detail) {
-  if (mediaType === "movie") return Number(detail.runtime) || 105;
-  const arr = Array.isArray(detail.episode_run_time) ? detail.episode_run_time.filter((n) => n > 0) : [];
-  if (arr.length) return Math.round(arr.reduce((a, b) => a + b, 0) / arr.length);
-  return Number(detail.last_episode_to_air?.runtime) || Number(detail.next_episode_to_air?.runtime) || 45;
+function* batches(items) {
+  for (let start = 0; start < items.length; start += BATCH_SIZE) {
+    yield items.slice(start, start + BATCH_SIZE);
+  }
 }
 
-// 1. Mevcut Supabase satırlarını gerçek TMDB afiş ve puanlarıyla zenginleştir
-const { data: existingRows, error: existingErr } = await db
-  .from("tr_media_catalog")
-  .select("id, tmdb_id, media_type, title_tr, overview_tr, tr_flatrate_providers, provider_meta, poster_theme");
-if (existingErr) throw existingErr;
+async function readCatalog(columns) {
+  const rows = [];
+  let lastId = 0;
+  for (;;) {
+    const { data, error } = await table().select(columns).gt("id", lastId).order("id").limit(READ_PAGE_SIZE);
+    if (error) throw error;
+    if (!data.length) return rows;
+    rows.push(...data);
+    lastId = data.at(-1).id;
+  }
+}
 
-console.log(`Mevcut ${existingRows.length} kayıt TMDB ile zenginleştiriliyor...`);
-const existingByKey = new Map(existingRows.map((r) => [`${r.media_type}:${r.tmdb_id}`, r]));
+function trailerKey(videos) {
+  const trailers = (videos?.results ?? []).filter(video =>
+    video.site === "YouTube" && video.type === "Trailer" && video.official === true &&
+    /^[\w-]{11}$/u.test(video.key ?? ""),
+  );
+  return (trailers.find(video => video.iso_639_1 === "tr") ??
+    trailers.find(video => video.iso_639_1 === "en"))?.key ?? null;
+}
 
-let enrichedCount = 0;
-for (const row of existingRows) {
-  try {
-    const detail = await tmdb(`${row.media_type}/${row.tmdb_id}`, {
-      append_to_response: "videos,watch/providers",
-    });
-    const patch = {
-      poster_path: detail.poster_path || null,
+function runtimeMinutes(mediaType, detail) {
+  const runtimes = (detail.episode_run_time ?? []).filter(n => Number.isFinite(n) && n > 0);
+  const runtime = mediaType === "movie" ? detail.runtime
+    : runtimes.length ? runtimes.reduce((sum, n) => sum + n, 0) / runtimes.length
+    : detail.last_episode_to_air?.runtime || detail.next_episode_to_air?.runtime;
+  return Number.isFinite(runtime) && runtime > 0 ? Math.min(360, Math.round(runtime)) : null;
+}
+
+function findTurkishOverview(detail) {
+  const turkish = (detail.translations?.translations ?? []).filter(translation =>
+    translation.iso_639_1 === "tr" && hasOverview(translation.data?.overview),
+  );
+  return (turkish.find(translation => translation.iso_3166_1 === "TR") ?? turkish[0])?.data.overview;
+}
+
+function flatrateMeta(platform) {
+  return { source: "tmdb_flatrate", accessType: TR_PROVIDERS[platform].accessType, verifiedAt: TODAY };
+}
+
+function collectDiscovery(discovered, jobs, pages) {
+  for (const [index, page] of pages.entries()) {
+    const { platform, mediaType, network, params } = jobs[index];
+    const meta = network ? CANDIDATE : flatrateMeta(platform);
+    for (const item of page.results ?? []) {
+      const minRating = network || (platform === "tabii" && item.original_language === "tr") ? 0 : 5.2;
+      if (!hasPoster(item.poster_path) || !hasOverview(item.overview) || !(item.vote_average >= minRating)) continue;
+      if ((item.vote_count ?? 0) < (params["vote_count.gte"] ?? 0)) continue;
+      const key = mediaKey(mediaType, item.id);
+      let entry = discovered.get(key);
+      if (!entry) {
+        entry = { mediaType, item, providerMeta: {} };
+        discovered.set(key, entry);
+      }
+      // A Turkish network affiliation can't replace a TR flatrate listing.
+      if (!entry.providerMeta[platform] || !network) entry.providerMeta[platform] = meta;
+    }
+  }
+}
+
+function providerPatch(row, { providerMeta: additions }) {
+  const providers = new Set(row.tr_flatrate_providers);
+  const providerMeta = { ...row.provider_meta };
+  let changed = false;
+  for (const [platform, meta] of Object.entries(additions)) {
+    const previous = providerMeta[platform];
+    if (!providers.has(platform)) {
+      providers.add(platform);
+      changed = true;
+    }
+    if (!previous || (previous.source === CANDIDATE.source && meta.source === "tmdb_flatrate")) {
+      providerMeta[platform] = { ...previous, ...meta };
+      changed = true;
+    }
+  }
+  return changed ? {
+    tr_flatrate_providers: [...providers].sort(),
+    provider_meta: Object.fromEntries(Object.entries(providerMeta).sort(([a], [b]) => a.localeCompare(b))),
+  } : null;
+}
+
+async function updateProviders(changes) {
+  const groups = new Map();
+  for (const { id, patch } of changes) {
+    const key = JSON.stringify(patch);
+    if (!groups.has(key)) groups.set(key, { patch, ids: [] });
+    groups.get(key).ids.push(id);
+  }
+  // Group identical updates so we can PATCH existing rows without sending insert-only columns.
+  const jobs = [...groups.values()].flatMap(({ patch, ids }) => [...batches(ids)].map(ids => ({ patch, ids })));
+  await mapConcurrent(jobs, async ({ patch, ids }) => {
+    const { error } = await table().update({ ...patch, updated_at: new Date().toISOString() }).in("id", ids);
+    if (error) throw error;
+  });
+}
+
+async function main() {
+  const existing = await readCatalog(CATALOG_COLUMNS);
+  const existingByKey = new Map(existing.map(row => [mediaKey(row.media_type, row.tmdb_id), row]));
+  const missingPoster = existing.filter(row => !hasPoster(row.poster_path));
+  const seedIds = new Set(Object.values(NETWORK_SEEDS).flatMap(({ ids }) => ids));
+  const seedDetails = new Map();
+
+  const enriched = await mapConcurrent(missingPoster, async row => {
+    const detail = await tmdb(`${row.media_type}/${row.tmdb_id}`, DETAIL_PARAMS, { allowMissing: true });
+    if (row.media_type === "tv" && seedIds.has(row.tmdb_id)) seedDetails.set(row.tmdb_id, detail);
+    if (!hasPoster(detail?.poster_path)) return false;
+    const { error } = await table().update({
+      poster_path: detail.poster_path,
       backdrop_path: detail.backdrop_path || null,
       original_title: detail.original_title || detail.original_name || null,
-      original_language: detail.original_language ? String(detail.original_language).slice(0, 8) : null,
-      vote_average: Number(detail.vote_average || 0).toFixed(1),
-      vote_count: Number(detail.vote_count || 0),
-      trailer_yt_key: extractYoutubeKey(detail.videos),
+      original_language: detail.original_language || null,
+      vote_average: detail.vote_average ?? 0,
+      vote_count: detail.vote_count ?? 0,
+      trailer_yt_key: trailerKey(detail.videos),
       updated_at: new Date().toISOString(),
-    };
-    const { error } = await db.from("tr_media_catalog").update(patch).eq("id", row.id);
+    }).eq("id", row.id);
     if (error) throw error;
-    enrichedCount++;
-  } catch (err) {
-    console.warn(`Zenginleştirme atlandı (${row.media_type}/${row.tmdb_id}):`, err.message);
-  }
-}
-console.log(`Mevcut tohum kayıtlarından ${enrichedCount}/${existingRows.length} tanesi gerçek TMDB verisiyle güncellendi.`);
+    return true;
+  });
 
-// 2. 7 TMDB-destekli TR platformundan popüler + Türkçe özetli + afişli yapımları çek
-const discovered = new Map();
+  // Network IDs require a seed lookup even when its catalog row already has a poster.
+  await mapConcurrent([...seedIds].filter(id => !seedDetails.has(id)), async id => {
+    seedDetails.set(id, await tmdb(`tv/${id}`, {}, { allowMissing: true }));
+  });
 
-for (const [platform, cfg] of Object.entries(TR_PROVIDERS)) {
-  for (const mediaType of ["movie", "tv"]) {
-    try {
-      const minVotes = platform === "tabii" || platform === "tod" ? 15 : platform === "mubi" ? 40 : 120;
-      const res = await tmdb(`discover/${mediaType}`, {
-        watch_region: "TR",
-        with_watch_monetization_types: "flatrate",
-        with_watch_providers: String(cfg.id),
-        sort_by: "popularity.desc",
-        "vote_count.gte": String(minVotes),
-        include_adult: "false",
-        page: "1",
-      });
-      const items = (res.results ?? []).filter(
-        (it) => it.poster_path && typeof it.overview === "string" && it.overview.trim().length >= 25,
-      );
-      let added = 0;
-      for (const it of items) {
-        if (added >= cfg.perType) break;
-        const key = `${mediaType}:${it.id}`;
-        if (!discovered.has(key)) {
-          discovered.set(key, {
-            mediaType,
-            tmdbId: it.id,
-            titleTr: (it.title || it.name || "").trim(),
-            originalTitle: (it.original_title || it.original_name || "").trim(),
-            overviewTr: firstSentence(it.overview),
-            posterPath: it.poster_path,
-            backdropPath: it.backdrop_path || null,
-            releaseYear: Number((it.release_date || it.first_air_date || "").slice(0, 4)) || 2020,
-            voteAverage: Number(it.vote_average || 0),
-            voteCount: Number(it.vote_count || 0),
-            originalLanguage: (it.original_language || "").slice(0, 8),
-            genreIds: Array.isArray(it.genre_ids) ? it.genre_ids : [],
-            providers: new Set(),
-            providerMeta: {},
+  const jobs = [];
+  for (const [platform, config] of Object.entries(TR_PROVIDERS)) {
+    for (const mediaType of ["movie", "tv"]) {
+      const [popular, topRated, minVotes] = config[mediaType];
+      for (const [sort, pages] of [["popularity.desc", popular], ["vote_average.desc", topRated]]) {
+        for (let page = 1; page <= pages; page++) {
+          jobs.push({
+            platform, mediaType, params: {
+              watch_region: "TR", with_watch_monetization_types: "flatrate",
+              with_watch_providers: config.id, sort_by: sort, "vote_count.gte": minVotes,
+              "vote_average.gte": platform === "tabii" ? 0 : 5.2, page,
+            },
           });
         }
-        const entry = discovered.get(key);
-        entry.providers.add(platform);
-        entry.providerMeta[platform] = {
-          source: "tmdb_flatrate",
-          accessType: cfg.accessType,
-          verifiedAt: TODAY,
-        };
-        added++;
       }
-      console.log(`Keşif [${platform}/${mediaType}]: ${added} yapım`);
-    } catch (err) {
-      console.warn(`Keşif hatası [${platform}/${mediaType}]:`, err.message);
     }
   }
-}
-
-// 3. Yeni bulunan yapımların süre + fragman detayını çek ve Supabase'e upsert et
-const rowsToUpsert = [];
-let idx = 0;
-
-for (const [key, entry] of discovered.entries()) {
-  const existing = existingByKey.get(key);
-  if (existing) {
-    // Mevcut kuratörlü tohumun yeni TR platformlarını ekle ama el yapımı Türkçe özeti koru
-    const mergedProviders = [...new Set([...(existing.tr_flatrate_providers || []), ...entry.providers])];
-    const mergedMeta = { ...(existing.provider_meta || {}) };
-    for (const [p, meta] of Object.entries(entry.providerMeta)) {
-      if (!mergedMeta[p]) mergedMeta[p] = meta;
+  for (const [platform, { name, ids }] of Object.entries(NETWORK_SEEDS)) {
+    const networkIds = new Set(ids.flatMap(id => (seedDetails.get(id)?.networks ?? [])
+      .filter(network => Number.isInteger(network.id) &&
+        name.test(network.name?.normalize("NFKD").replace(/\p{M}/gu, "")))
+      .map(network => network.id)));
+    if (!networkIds.size) console.warn(`TMDB ağ kimliği bulunamadı: ${platform}`);
+    for (const id of networkIds) {
+      for (let page = 1; page <= 3; page++) {
+        jobs.push({ platform, mediaType: "tv", network: true, params: {
+          with_networks: id, with_original_language: "tr", sort_by: "popularity.desc", page,
+        } });
+      }
     }
-    await db
-      .from("tr_media_catalog")
-      .update({ tr_flatrate_providers: mergedProviders, provider_meta: mergedMeta, updated_at: new Date().toISOString() })
-      .eq("id", existing.id);
-    continue;
   }
 
-  try {
-    const detail = await tmdb(`${entry.mediaType}/${entry.tmdbId}`, { append_to_response: "videos" });
-    const runtimeMinutes = extractRuntime(entry.mediaType, detail);
-    const genres = entry.genreIds.map((g) => GENRE_TR[g]).filter(Boolean);
-    const id = entry.tmdbId * 2 + Number(entry.mediaType === "tv");
-    rowsToUpsert.push({
-      id,
-      tmdb_id: entry.tmdbId,
-      media_type: entry.mediaType,
-      title_tr: entry.titleTr || detail.title || detail.name || "Adsız",
-      original_title: entry.originalTitle || null,
-      overview_tr: entry.overviewTr,
-      poster_path: entry.posterPath,
-      backdrop_path: entry.backdropPath,
-      release_year: entry.releaseYear,
-      runtime_minutes: Math.max(5, Math.min(360, runtimeMinutes)),
-      vote_average: Number(entry.voteAverage.toFixed(1)),
-      vote_count: entry.voteCount,
-      original_language: entry.originalLanguage || null,
-      normalized_genres: genres.length ? genres.slice(0, 3) : ["Dram"],
-      mood_tags: deriveMoods(entry.genreIds),
-      tr_flatrate_providers: [...entry.providers],
-      provider_meta: entry.providerMeta,
-      poster_theme: THEMES[idx++ % THEMES.length],
-      trailer_yt_key: extractYoutubeKey(detail.videos),
-      updated_at: new Date().toISOString(),
+  const pages = await mapConcurrent(jobs, ({ mediaType, params }) =>
+    tmdb(`discover/${mediaType}`, { include_adult: "false", ...params }));
+  const discovered = new Map();
+  collectDiscovery(discovered, jobs, pages);
+
+  const changes = [];
+  const newEntries = [];
+  for (const [key, entry] of discovered) {
+    const existingRow = existingByKey.get(key);
+    if (!existingRow) newEntries.push(entry);
+    else {
+      const patch = providerPatch(existingRow, entry);
+      if (patch) changes.push({ id: existingRow.id, patch });
+    }
+  }
+  await updateProviders(changes);
+  console.log(`Keşif: ${jobs.length} sorgu, ${discovered.size} aday, ${newEntries.length} yeni aday.`);
+
+  let newlyUpserted = 0;
+  let rejectedDetails = 0;
+  for (const batch of batches(newEntries)) {
+    const details = await mapConcurrent(batch, async ({ mediaType, item, providerMeta }, index) => {
+      const candidateTabii = providerMeta.tabii?.source === CANDIDATE.source;
+      let detail = null;
+      try {
+        detail = await tmdb(`${mediaType}/${item.id}`, {
+          ...DETAIL_PARAMS,
+          // A localized discovery result alone doesn't prove a Turkish translation exists.
+          append_to_response: candidateTabii ? "videos,translations,watch/providers" : "videos,translations",
+        }, { allowMissing: true });
+      } catch (err) {
+        console.warn(`Detay atlandı (${mediaType}/${item.id}):`, err.message);
+        return null;
+      }
+      const overview = detail && findTurkishOverview(detail);
+      if (!overview) return null;
+
+      if (candidateTabii && detail["watch/providers"]?.results?.TR?.flatrate?.some(
+        provider => provider.provider_id === TR_PROVIDERS.tabii.id,
+      )) providerMeta.tabii = flatrateMeta("tabii");
+
+      const genreIds = item.genre_ids ?? [];
+      const genres = genreIds.map(id => GENRE_TR[id]).filter(Boolean);
+      return {
+        id: item.id * 2 + Number(mediaType === "tv"),
+        tmdb_id: item.id,
+        media_type: mediaType,
+        title_tr: (item.title || item.name || detail.title || detail.name || "Adsız").trim(),
+        original_title: item.original_title || item.original_name || null,
+        overview_tr: firstSentence(overview),
+        poster_path: item.poster_path,
+        backdrop_path: item.backdrop_path || null,
+        release_year: Number((item.release_date || item.first_air_date || "").slice(0, 4)) || null,
+        runtime_minutes: runtimeMinutes(mediaType, detail),
+        vote_average: item.vote_average,
+        vote_count: item.vote_count ?? 0,
+        original_language: item.original_language || null,
+        normalized_genres: genres.length ? genres.slice(0, 3) : ["Dram"],
+        mood_tags: deriveMoods(genreIds),
+        tr_flatrate_providers: Object.keys(providerMeta).sort(),
+        provider_meta: providerMeta,
+        poster_theme: THEMES[Math.abs(item.id) % THEMES.length],
+        trailer_yt_key: trailerKey(detail.videos),
+        updated_at: new Date().toISOString(),
+      };
     });
-  } catch (err) {
-    console.warn(`Detay atlandı (${key}):`, err.message);
+    const rows = details.filter(Boolean);
+    rejectedDetails += details.length - rows.length;
+    if (!rows.length) continue;
+    const { count, error } = await table().upsert(rows, {
+      onConflict: "tmdb_id,media_type", ignoreDuplicates: true, count: "exact",
+    });
+    if (error) throw error;
+    newlyUpserted += count ?? rows.length;
   }
+
+  const catalog = await readCatalog("id, poster_path, tr_flatrate_providers");
+  const perPlatform = Object.fromEntries(["netflix", "prime", "disney", "max", "mubi", "gain", "tod", "tabii"]
+    .map(platform => [platform, catalog.filter(row => row.tr_flatrate_providers?.includes(platform)).length]));
+  console.log(JSON.stringify({
+    enrichedSeeds: enriched.filter(Boolean).length,
+    updatedProviders: changes.length,
+    newlyUpserted,
+    rejectedDetails,
+    totalCatalogRows: catalog.length,
+    rowsWithRealPoster: catalog.filter(row => hasPoster(row.poster_path)).length,
+    perPlatform,
+  }));
 }
 
-if (rowsToUpsert.length) {
-  const { error: upsertErr } = await db
-    .from("tr_media_catalog")
-    .upsert(rowsToUpsert, { onConflict: "tmdb_id,media_type" });
-  if (upsertErr) throw upsertErr;
-}
-
-const { count: totalCount } = await db
-  .from("tr_media_catalog")
-  .select("id", { count: "exact", head: true });
-
-const { count: withPosterCount } = await db
-  .from("tr_media_catalog")
-  .select("id", { count: "exact", head: true })
-  .not("poster_path", "is", null);
-
-console.log(
-  "SENKRON TAMAMLANDI:",
-  JSON.stringify({
-    enrichedSeeds: enrichedCount,
-    newlyUpserted: rowsToUpsert.length,
-    totalCatalogRows: totalCount,
-    rowsWithRealPoster: withPosterCount,
-  }),
-);
+await main();
