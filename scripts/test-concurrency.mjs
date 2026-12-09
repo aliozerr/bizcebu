@@ -1,0 +1,87 @@
+// Run with Node >=22.13. Uses the actual TS store, isolated JSON and independent workers.
+import assert from "node:assert/strict";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+
+const require = createRequire(import.meta.url);
+require.extensions[".ts"] = (module, file) => module._compile(ts.transpileModule(readFileSync(file, "utf8"), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+}).outputText, file);
+delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+const { dispatch } = require("../src/lib/store.ts");
+
+function simultaneous(requests) {
+  // Release the workers together after both have loaded the backend.
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  let ready = 0;
+  return Promise.all(requests.map(args => new Promise((resolve, reject) => {
+    const w = new Worker(new URL(import.meta.url), { workerData: { args, gate } });
+    w.on("error", reject);
+    w.on("exit", code => { if (code) reject(new Error("Worker exit " + code)); });
+    w.on("message", msg => {
+      if (msg === "ready") {
+        if (++ready === requests.length) { Atomics.store(gate, 0, 1); Atomics.notify(gate, 0); }
+      } else resolve(msg);
+    });
+  })));
+}
+
+if (!isMainThread) {
+  parentPort.postMessage("ready");
+  Atomics.wait(workerData.gate, 0, 0);
+  parentPort.postMessage(await dispatch(...workerData.args));
+} else {
+  const dir = await mkdtemp(join(tmpdir(), "bizcebu-test-"));
+  process.env.BIZCEBU_DEV_STORE_PATH = join(dir, "state.json");
+  try {
+    const host = randomUUID(), guest = randomUUID(), visitor = randomUUID();
+    const settings = { mediaFormat: "both", selectedProviders: ["netflix", "prime"], preferShortRuntime: false };
+    const create = async () => (await dispatch("create", host, "", settings)).room;
+    const room = await create();
+    assert.equal(room.storageMode, "local-dev");
+    assert.match(room.code, /^[A-HJ-NP-Z2-9]{6}$/);
+    const code = room.code;
+    const joined = (await dispatch("join", guest, code, {})).room;
+    const [first, second] = joined.deck;
+    const like = { mediaId: first.id, decision: "like", roundNumber: 1 };
+    await simultaneous([["swipe", host, code, like], ["swipe", guest, code, like]]);
+    const read = async (g = host, c = code) => (await dispatch("read", g, c)).room;
+    const match = (await read()).activeMatch;
+    assert.ok(match);
+    assert.equal(match.id, (await read(guest)).activeMatch.id);
+    for (const result of await simultaneous([["swipe", host, code, like], ["swipe", guest, code, like]])) {
+      assert.equal(result.matched.id, match.id);
+      assert.deepEqual(result.room.mySwipedIds, [first.id]);
+    }
+    await dispatch("swipe", guest, code, { ...like, undo: true });
+    assert.equal((await read()).activeMatch, null);
+    const again = (await dispatch("swipe", guest, code, like)).matched;
+    await dispatch("shortlist", host, code, { matchId: again.id, shortlisted: true });
+    const watched = { mediaId: second.id, roundNumber: 1, decision: "watched" };
+    await dispatch("swipe", host, code, watched);
+    assert(!(await read(guest)).deck.some(c => c.id === second.id));
+    await dispatch("swipe", host, code, { ...watched, undo: true });
+    assert((await read(guest)).deck.some(c => c.id === second.id));
+    await dispatch("swipe", host, code, watched);
+    await dispatch("round", host, code, {});
+    await assert.rejects(dispatch("swipe", guest, code, like), e => e.status === 409);
+    const next = await create();
+    assert.equal(next.pairSpaceId, null);
+    assert(!next.deck.some(c => c.id === second.id));
+    const linked = (await dispatch("join", guest, next.code, {})).room;
+    assert.equal(linked.pairSpaceId, joined.pairSpaceId);
+    assert.equal(linked.pairHistoryLinkedCount, 1);
+    assert.equal(linked.shortlist[0].id, again.id);
+    assert.equal((await read(visitor, next.code)).previousMatches.length, 0);
+    await assert.rejects(dispatch("join", visitor, next.code, {}), e => e.status === 409);
+    assert.equal((await dispatch("profile", guest)).profile.recentSpace.totalSessions, 2);
+    console.log("Geçti: eşzamanlı oy, tekrar, yeniden bağlanma, geri al, yeni tur, izlenenler, kısa liste ve yeni odada çift geçmişi.");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}

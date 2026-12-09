@@ -1,0 +1,20 @@
+{
+  "id": "/",
+  "name": "Bizce Bu — Bu Gece Ne İzlesek?",
+  "short_name": "Bizce Bu",
+  "description": "Bu akşam ne izleyelim? İkimizin de izleyeceği bir şey seçelim. Kayıt gerekmiyor.",
+  "lang": "tr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#321621",
+  "background_color": "#1C0C12",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='512'%20height='512'%20viewBox='0%200%2048%2048'%3E%3Crect%20width='48'%20height='48'%20fill='%23321621'/%3E%3Cpath%20d='M12%2036V24a12%2012%200%200%201%2024%200v12M17%2036V24a7%207%200%200%201%2014%200v12M22%2036V24a2%202%200%200%201%204%200v12'%20fill='none'%20stroke='%23E2BFC4'%20stroke-width='1.25'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+node_modules/
+.next/
+.vercel
+out/
+.env
+.env.local
+.env.*.local
+.bizcebu-dev-store.json
+npm-debug.log*
+.DS_Store
+*.tsbuildinfo
+next-env.d.ts
