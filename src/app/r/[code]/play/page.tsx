@@ -12,7 +12,8 @@ import { RoundReveal } from "@/components/play/RoundReveal";
 import { SwipeDeck } from "@/components/play/SwipeDeck";
 import { usePosterPreload } from "@/lib/use-poster-preload";
 import { useRoomRealtime } from "@/lib/use-room-realtime";
-import type { CatalogItem, RoomSnapshot, SwipeDecision } from "@/types/bizcebu";
+import { AvatarBadge } from "@/components/gece-seansi/AvatarBadge";
+import type { AvatarId, CatalogItem, RoomSnapshot, SwipeDecision } from "@/types/bizcebu";
 
 const iconButton = "grid size-10 shrink-0 place-items-center rounded-[3px] border border-[var(--line,#b4a09c55)] hover:border-[#e2bfc4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0cbd2]";
 const serif = "font-normal leading-none tracking-[-.045em] [font-family:var(--display,var(--font-playfair,Didot)),serif]";
@@ -414,6 +415,7 @@ function PlayRoom({ code }: { code: string }) {
     Array.from(displayName.trim())[0]?.toLocaleUpperCase("tr-TR") || "B",
   ) ?? [];
   const memberInitials: [string, string] = [firstInitial, secondInitial];
+  const memberAvatars: [AvatarId | null, AvatarId | null] = [room?.members[0]?.avatarId ?? null, room?.members[1]?.avatarId ?? null];
   const roomName = room?.pairLabel || (room && room.members.length > 1
     ? room.members.map((member) => member.displayName).join(" & ")
     : "Bizce Bu");
@@ -428,13 +430,23 @@ function PlayRoom({ code }: { code: string }) {
   return (
     <div className="min-h-svh overscroll-none bg-[#1c0c12] text-[var(--ink,#faeee9)] [font-family:var(--body,var(--font-jakarta)),sans-serif]">
       <div className="relative mx-auto w-full max-w-[460px] md:py-6">
-        <main className="relative isolate flex min-h-svh w-full flex-col overflow-x-clip bg-[var(--bg,#321621)] bg-[image:var(--surface)] px-5 pt-[env(safe-area-inset-top)] pb-[max(16px,env(safe-area-inset-bottom))] sm:px-8 md:min-h-[calc(100svh-48px)] md:border md:border-[#b4a09c55]">
-          <header className="grid min-h-[clamp(60px,8svh,76px)] grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2.5 border-b border-[var(--line,#b4a09c55)]">
+        <main className={`${room && room.selfRole !== "visitor" && !match ? "max-sm:h-svh" : ""} relative isolate flex min-h-svh w-full flex-col overflow-x-clip bg-[var(--bg,#321621)] bg-[image:var(--surface)] px-5 pt-[env(safe-area-inset-top)] pb-[max(16px,env(safe-area-inset-bottom))] sm:px-8 md:min-h-[calc(100svh-48px)] md:border md:border-[#b4a09c55]`}>
+          <header className="grid min-h-[clamp(56px,8svh,76px)] grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2.5 border-b border-[var(--line,#b4a09c55)]">
             <Link href={lobbyPath} className={iconButton} aria-label="Salona dön">
               <ArrowLeft size={20} strokeWidth={1.5} aria-hidden="true" />
             </Link>
             <div className="min-w-0 text-center">
-              <p className="truncate text-sm font-semibold" title={roomName}>{roomName}</p>
+              <div className="flex min-w-0 items-center justify-center gap-1.5">
+                {room && room.selfRole !== "visitor" && (
+                  <div aria-hidden="true" className="flex shrink-0">
+                    {room.members.slice(0, 2).map((member, index) => (
+                      <AvatarBadge key={member.guestId} avatarId={member.avatarId} fallbackInitial={memberInitials[index]}
+                        tone={index ? "secondary" : "primary"} size="xs" className={index ? "-ml-1" : undefined} />
+                    ))}
+                  </div>
+                )}
+                <p className="truncate text-sm font-semibold" title={roomName}>{roomName}</p>
+              </div>
               <p className="mt-1 flex items-center justify-center gap-1.5 text-xs text-[var(--muted,#cfb9b8)]" role="status">
                 {room && !match && room.selfRole !== "visitor" && (
                   <span className={`size-1.5 shrink-0 rounded-full bg-[#e2bfc4] ${partner ? "" : "opacity-50"}`} aria-hidden="true" />
@@ -445,9 +457,8 @@ function PlayRoom({ code }: { code: string }) {
             {match && room.members.length >= 2 ? (
               <div className="-ml-2 flex justify-end" aria-hidden="true">
                 {room.members.slice(0, 2).map((member, index) => (
-                  <span key={member.guestId} className={`grid size-7 shrink-0 place-items-center rounded-full border border-[#321621] text-xs font-semibold ${index ? "-ml-1 bg-[#835265] text-[#faeee9]" : "bg-[#e4c7c6] text-[#3a1c28]"}`}>
-                    {memberInitials[index]}
-                  </span>
+                  <AvatarBadge key={member.guestId} avatarId={member.avatarId} fallbackInitial={memberInitials[index]}
+                    tone={index ? "secondary" : "primary"} size="sm" className={index ? "-ml-1" : undefined} />
                 ))}
               </div>
             ) : (
@@ -458,7 +469,7 @@ function PlayRoom({ code }: { code: string }) {
           </header>
 
           {!!room?.pairHistoryLinkedCount && room.selfRole !== "visitor" && (
-            <p className="mt-2.5 border-l border-[#d6b7bd] bg-[#5d324555] px-2.5 py-1.5 text-xs text-[var(--mark,#e2bfc4)]">
+            <p className="mt-1.5 border-l border-[#d6b7bd] bg-[#5d324555] px-2.5 py-1 text-[11.5px] text-[var(--mark,#e2bfc4)]">
               Önceki salonunuzdan {room.pairHistoryLinkedCount} eşleşme getirildi.
             </p>
           )}
@@ -480,7 +491,7 @@ function PlayRoom({ code }: { code: string }) {
             </section>
           ) : match ? (
             showReveal ? (
-              <MatchReveal key={match.id} match={match} memberInitials={memberInitials} onComplete={markRevealed} />
+              <MatchReveal key={match.id} match={match} memberInitials={memberInitials} memberAvatars={memberAvatars} onComplete={markRevealed} />
             ) : (
               <MatchView
                 key={`view:${match.id}`}

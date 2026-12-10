@@ -25,7 +25,7 @@ export interface SwipeDeckProps {
   onNewRound: () => void;
 }
 
-const control = "inline-flex min-h-11 items-center gap-1.5 rounded-[3px] hover:text-[#faeee9] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0cbd2] disabled:opacity-45";
+const control = "inline-flex items-center gap-1.5 rounded-[3px] hover:text-[#faeee9] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0cbd2] disabled:opacity-45";
 const serif = "font-normal leading-none tracking-[-.045em] [font-family:var(--display,var(--font-playfair,Didot)),serif]";
 const slots = [0, 1, 2] as const;
 
@@ -176,15 +176,15 @@ export function SwipeDeck({
   }, [activeId, busy, canUndo, onUndo, stale, vote]);
 
   return (
-    <>
-      <header className="mt-[clamp(18px,3svh,28px)] mb-[clamp(16px,2.8svh,26px)] flex items-end justify-between gap-3 [@media(max-height:700px)]:my-3">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <header className="mt-2.5 mb-2.5 sm:mt-4 sm:mb-4 flex items-end justify-between gap-3">
         <h1 className={`${serif} text-[clamp(35px,10vw,47px)]`}>Bu gece seç</h1>
         <span aria-label="Kart sırası" className="shrink-0 pb-1 text-xs tabular-nums text-[var(--muted,#cfb9b8)]">
           {String(position).padStart(2, "0")} / {total}
         </span>
       </header>
 
-      <div className="relative mr-[13px] ml-[9px] h-[clamp(380px,calc(100svh-285px),576px)]">
+      <div className="relative mr-[13px] ml-[9px] min-h-[360px] max-h-[640px] flex-1 sm:flex-none sm:h-[clamp(480px,calc(100svh-252px),640px)]">
         {hasActiveCard && visible.map((item, index) => ({ item, slot: slots[index] })).reverse().map(({ item, slot }) => (
           <SwipeCard
             key={item.id}
@@ -211,7 +211,7 @@ export function SwipeDeck({
               type="button"
               disabled={busy}
               onClick={onNewRound}
-              className={`${control} mt-1 bg-[#ded0c9] px-3.5 text-sm font-semibold text-[#301721] hover:bg-[#f3e1db] hover:text-[#301721]`}
+              className={`${control} mt-1 min-h-11 bg-[#ded0c9] px-3.5 text-sm font-semibold text-[#301721] hover:bg-[#f3e1db] hover:text-[#301721]`}
             >
               <RotateCcw aria-hidden="true" size={16} strokeWidth={1.5} /> Yeni tur başlat
             </button>
@@ -225,26 +225,26 @@ export function SwipeDeck({
       </div>
 
       {hasActiveCard && (
-        <div className="mt-[clamp(21px,3.5svh,35px)] flex items-center gap-2 px-1 text-[13px] text-[var(--muted,#cfb9b8)] sm:px-2 [@media(max-height:700px)]:mt-3">
-          <button type="button" className={control} disabled={busy} onClick={() => vote("pass")}>
+        <div className="mt-2.5 sm:mt-3.5 flex items-center gap-2 px-1 text-[13px] text-[var(--muted,#cfb9b8)] sm:px-2">
+          <button type="button" className={`${control} min-h-11`} disabled={busy} onClick={() => vote("pass")}>
             <ArrowLeft aria-hidden="true" size={16} strokeWidth={1.5} /> Geç
           </button>
           <span aria-hidden="true" className="h-px flex-1 bg-[var(--line,#b4a09c55)]" />
           <span id={instructionsId} className="whitespace-nowrap">Kartı kaydır</span>
           <span aria-hidden="true" className="h-px flex-1 bg-[var(--line,#b4a09c55)]" />
-          <button type="button" className={control} disabled={busy} onClick={() => vote("like")}>
+          <button type="button" className={`${control} min-h-11`} disabled={busy} onClick={() => vote("like")}>
             İzleyelim <ArrowRight aria-hidden="true" size={16} strokeWidth={1.5} />
           </button>
         </div>
       )}
 
       {!stale && (
-        <div className="mt-1.5 flex justify-center text-[13px] text-[var(--muted,#cfb9b8)] [@media(max-height:700px)]:mt-0">
-          <button type="button" className={control} disabled={!canUndo || busy} onClick={onUndo}>
+        <div className="mt-1 flex justify-center pt-1 pb-0.5 text-[13px] text-[var(--muted,#cfb9b8)] sm:mt-auto">
+          <button type="button" className={`${control} min-h-10`} disabled={!canUndo || busy} onClick={onUndo}>
             <Undo2 aria-hidden="true" size={16} strokeWidth={1.5} /> Geri al
           </button>
         </div>
       )}
-    </>
+    </div>
   );
 }

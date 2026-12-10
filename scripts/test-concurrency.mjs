@@ -43,8 +43,37 @@ if (!isMainThread) {
   try {
     const host = randomUUID(), guest = randomUUID(), visitor = randomUUID();
     const settings = { mediaFormat: "both", selectedProviders: ["netflix", "prime"], preferShortRuntime: false };
+    const codecHost = randomUUID(), codecGuest = randomUUID();
+    const created = (await dispatch("create", codecHost, "", {
+      ...settings, deckSize: 32, selectedMood: "bilimkurgu", avatarId: "kedi", nickname: " Ada "
+    })).room;
+    assert.equal(created.selfNickname, "Ada");
+    assert.equal(created.selfAvatarId, "kedi");
+    assert.equal(created.deckSize, 32);
+    assert.equal(created.selectedMood, "bilimkurgu");
+    assert.deepEqual(created.selectedProviders, settings.selectedProviders);
+    const paired = (await dispatch("join", codecGuest, created.code, { avatarId: "tilki" })).room;
+    assert.equal(paired.selfNickname, null);
+    assert.equal(paired.selfAvatarId, "tilki");
+    assert.equal(paired.pairLabel, "Ada & Konuk");
+    assert.deepEqual(paired.members.map(m => [m.displayName, m.avatarId]), [["Ada", "kedi"], ["Konuk", "tilki"]]);
+    const profile = (await dispatch("profile", codecHost)).profile;
+    assert.deepEqual(profile.recentSpace.memberAvatars, ["kedi", "tilki"]);
+    assert.equal(profile.recentSpace.displayLabel, paired.pairLabel);
+    assert.equal(profile.preferredDeckSize, 32);
+    assert.deepEqual(profile.selectedProviders, settings.selectedProviders);
+    const larger = (await dispatch("round", codecHost, created.code, { deckSize: 128 })).room;
+    assert.equal(larger.deckSize, 128);
+    assert.deepEqual(larger.selectedProviders, settings.selectedProviders);
+    const patched = (await dispatch("patch", codecHost, "", { deckSize: 256 })).profile;
+    assert.equal(patched.preferredDeckSize, 256);
+    assert.deepEqual(patched.selectedProviders, settings.selectedProviders);
+    assert.deepEqual([patched.nickname, patched.avatarId], ["Ada", "kedi"]);
+    const cleared = (await dispatch("patch", codecHost, "", { nickname: " Ada ", avatarId: null })).profile;
+    assert.deepEqual([cleared.nickname, cleared.avatarId], ["Ada", null]);
     const create = async () => (await dispatch("create", host, "", settings)).room;
     const room = await create();
+    assert.equal(room.deckSize, 64);
     assert.equal(room.storageMode, "local-dev");
     assert.match(room.code, /^[A-HJ-NP-Z2-9]{6}$/);
     const code = room.code;

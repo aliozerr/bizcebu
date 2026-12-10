@@ -43,7 +43,7 @@ export const frontFaceStyle = {
   backfaceVisibility: "hidden", WebkitBackfaceVisibility: "hidden", transform: "rotateY(0deg) translateZ(1px)",
 } as const;
 export const flipperStyle = { transformStyle: "preserve-3d", WebkitTransformStyle: "preserve-3d" } as const;
-const cardTitle = "line-clamp-2 shrink-0 wrap-anywhere font-normal text-[clamp(22px,6vw,26px)] sm:text-[clamp(26px,6.4vw,32px)] leading-[1.05] tracking-[-.045em] [font-family:var(--display,var(--font-playfair,Didot)),serif]";
+const cardTitle = "line-clamp-2 shrink-0 wrap-anywhere font-normal text-[clamp(21px,5.6vw,25px)] sm:text-[clamp(25px,6vw,30px)] leading-[1.04] tracking-[-.045em] [font-family:var(--display,var(--font-playfair,Didot)),serif]";
 const returnControl = "inline-flex min-h-9 shrink-0 items-center rounded-[3px] px-1 text-xs text-[#e2bfc4] hover:text-[#faeee9]";
 const noFlip = "button, a, [data-no-flip]";
 const snapBack = { type: "spring", stiffness: 460, damping: 32, mass: 0.9 } as const;
@@ -63,7 +63,7 @@ export function SwipeCardContent({
       <div className="pointer-events-none min-h-0 flex-1 overflow-hidden bg-[#321621]">
         <EditorialPoster item={item} fit="contain" priority={slot === 0 ? "high" : "low"} />
       </div>
-      <div className="flex h-[154px] shrink-0 flex-col overflow-hidden bg-[#43222f] px-4 py-2.5 sm:h-[178px] sm:px-[18px] [&>p]:mt-1">
+      <div className="flex h-[138px] shrink-0 flex-col overflow-hidden bg-[#43222f] px-4 py-2 sm:h-[158px] sm:px-[18px] [&>p]:mt-1 [&>p:first-of-type]:truncate [&>p:first-of-type]:leading-[15px] [&>p:nth-of-type(2)]:leading-4">
         {slot !== 2 && (
           <>
             <h2 id={titleId} className={cardTitle}>
@@ -72,7 +72,7 @@ export function SwipeCardContent({
             <MediaDetails item={item} platformLabel={getPlatformActionLink(item, preferredProviders).providerLabel} />
           </>
         )}
-        {slot === 0 && <span className="mt-auto flex items-center justify-end gap-1 pt-1 text-[11px] text-[#e2bfc4cc]">Özet için dokun</span>}
+        {slot === 0 && <span className="mt-auto flex items-center justify-end gap-1 text-[11px] leading-[14px] text-[#e2bfc4cc]">Özet için dokun</span>}
       </div>
     </>
   );
@@ -385,19 +385,7 @@ export function SwipeCard({
       >
         <div className={`${frontFaceClass} ${flipped ? "pointer-events-none" : ""}`} style={frontFaceStyle} inert={flipped}>
           <SwipeCardContent item={item} preferredProviders={preferredProviders} slot={slot} titleId={titleId} />
-          {active && (
-            <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => choose("watched")}
-                className="absolute top-2.5 right-2.5 z-10 min-h-10 rounded-full border border-[#e2bfc466] bg-[#321621eb] px-3 text-xs font-medium text-[#faeee9] hover:border-[#e2bfc4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0cbd2] disabled:opacity-50"
-              >
-                Zaten izledim
-              </button>
-              <SwipeFeedback dragX={dragX} />
-            </>
-          )}
+          {active && <SwipeFeedback dragX={dragX} />}
         </div>
         {active && <SwipeCardBack item={item} preferredProviders={preferredProviders} flipped={flipped} titleId={backTitleId} onReturn={showFront} />}
       </motion.div>

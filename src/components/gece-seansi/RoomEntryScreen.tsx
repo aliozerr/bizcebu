@@ -6,9 +6,10 @@ import { useRouter } from "next/navigation";
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { toast } from "sonner";
-import type { ProviderId, RoomSnapshot } from "@/types/bizcebu";
+import { DEFAULT_DECK_SIZE, type AvatarId, type DeckSize, type ProviderId, type RoomSnapshot } from "@/types/bizcebu";
 import { HeroArches } from "./ArchMark";
-import { NicknameField, ProviderField, requestJson, SessionHeader } from "./SetupScreen";
+import { AvatarPicker } from "./AvatarBadge";
+import { DeckSizeField, NicknameField, ProviderField, requestJson, SessionHeader } from "./SetupScreen";
 
 function RoomHero({ children }: { children: ReactNode }) {
   return (
@@ -104,6 +105,8 @@ function RoomShare({ code }: { code: string }) {
 export default function RoomEntryScreen({ code }: { code: string }) {
   const router = useRouter();
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
+  const [avatarId, setAvatarId] = useState<AvatarId | null>(null);
+  const [deckSize, setDeckSize] = useState<DeckSize>(DEFAULT_DECK_SIZE);
   const [nickname, setNickname] = useState("");
   const [providers, setProviders] = useState<ProviderId[]>([]);
   const [loadError, setLoadError] = useState("");
@@ -129,6 +132,8 @@ export default function RoomEntryScreen({ code }: { code: string }) {
       .then(({ room }) => {
         if (controller.signal.aborted) return;
         setRoom(room);
+        setAvatarId(room.selfAvatarId ?? null);
+        setDeckSize(room.deckSize ?? DEFAULT_DECK_SIZE);
         setNickname(room.selfNickname ?? "");
         setProviders(room.selectedProviders);
       })
@@ -189,8 +194,8 @@ export default function RoomEntryScreen({ code }: { code: string }) {
     setSending(true);
     try {
       const body = action === "join"
-        ? { nickname: nickname.trim() || undefined, selectedProviders: providers }
-        : {};
+        ? { avatarId, nickname: nickname.trim() || undefined, selectedProviders: providers }
+        : { deckSize };
       const { room: updated } = await requestJson<{ room: RoomSnapshot }>(
         `${apiPath}/${action}`,
         {
@@ -252,9 +257,11 @@ export default function RoomEntryScreen({ code }: { code: string }) {
       <main className="gs-stage gs-room">
         <SessionHeader label="Oda daveti" />
         <RoomHero>{host} seni bu gece için <em>seçmeye çağırdı.</em></RoomHero>
+        <p className="gs-small mb-4 text-center">{room.deckSize ?? DEFAULT_DECK_SIZE} kart</p>
         <form id="room-join" className="gs-form" onSubmit={join} onChange={() => setActionError("")}>
           <ProviderField label="Ortak platformlar" value={providers} onChange={setProviders} />
           <NicknameField value={nickname} onChange={setNickname} />
+          <AvatarPicker value={avatarId} onChange={setAvatarId} fallbackInitial={nickname.trim() || "A"} />
         </form>
         <footer className="gs-footer">
           {actionError && <p className="gs-error" role="alert">{actionError}</p>}
@@ -287,6 +294,7 @@ export default function RoomEntryScreen({ code }: { code: string }) {
             <p className="gs-small">Henüz ortak bir seçim yok.</p>
           )}
         </section>
+        <div className="mt-5"><DeckSizeField deckSize={deckSize} onChange={setDeckSize} /></div>
         <footer className="gs-footer">
           {actionError && <p className="gs-error" role="alert">{actionError}</p>}
           <button className="gs-cta" type="button" onClick={() => submitRoomAction("round")} disabled={sending}>
@@ -305,6 +313,7 @@ export default function RoomEntryScreen({ code }: { code: string }) {
         {startedRound ? <>Yeni tur <em>hazır.</em></> : <>Odan <em>hazır.</em></>}
       </RoomHero>
       {isLobby && <p className="gs-live" role="status">Partnerin bekleniyor</p>}
+      <p className="gs-small mb-4 text-center">{room.deckSize ?? DEFAULT_DECK_SIZE} kart</p>
       <RoomShare code={room.code} />
       {(startedRound || canPreview) && (
         <footer className="gs-footer">

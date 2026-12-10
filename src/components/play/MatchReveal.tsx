@@ -2,11 +2,13 @@
 
 import { motion, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useRef } from "react";
-import type { MatchRecord } from "@/types/bizcebu";
+import { AvatarBadge } from "@/components/gece-seansi/AvatarBadge";
+import type { AvatarId, MatchRecord } from "@/types/bizcebu";
 import { EditorialPoster } from "./EditorialPoster";
 
 export interface MatchRevealProps {
   match: MatchRecord;
+  memberAvatars?: [AvatarId | null, AvatarId | null];
   memberInitials: [string, string];
   onComplete: () => void;
 }
@@ -21,7 +23,7 @@ const orbColors = [
   { face: "bg-[#d99aa8] text-[#faeee9]", halo: "#d99aa898" },
 ] as const;
 
-function Monogram({ initials, index }: { initials: string; index: 0 | 1 }) {
+function Monogram({ avatarId, initials, index }: { avatarId?: AvatarId | null; initials: string; index: 0 | 1 }) {
   const side = index === 0 ? -1 : 1;
   const { face, halo } = orbColors[index];
 
@@ -42,7 +44,7 @@ function Monogram({ initials, index }: { initials: string; index: 0 | 1 }) {
         style={{ background: `radial-gradient(circle, ${halo} 0%, transparent 71%)` }}
       />
       <span className={`${face} relative grid size-full place-items-center rounded-full border border-[#faeee999] font-serif text-[32px] leading-none`}>
-        {initials}
+        <AvatarBadge avatarId={avatarId} fallbackInitial={initials} tone={index ? "secondary" : "primary"} size="lg" />
       </span>
     </motion.div>
   );
@@ -71,7 +73,7 @@ function ShockwaveRing({ className, from, to, peak, delay, duration }: {
   );
 }
 
-export function MatchReveal({ match, memberInitials, onComplete }: MatchRevealProps) {
+export function MatchReveal({ match, memberInitials, memberAvatars, onComplete }: MatchRevealProps) {
   const reduceMotion = useReducedMotion();
   const completed = useRef(false);
   const skip = useRef<HTMLButtonElement>(null);
@@ -122,8 +124,8 @@ export function MatchReveal({ match, memberInitials, onComplete }: MatchRevealPr
           />
           <ShockwaveRing className="border-[1.5px] border-[#f7e1d7]" from={0.25} to={3.4} peak={0.85} delay={convergence} duration={0.56} />
           <ShockwaveRing className="border border-[#e2bfc4]" from={0.2} to={3.9} peak={0.55} delay={convergence + 0.09} duration={0.62} />
-          <Monogram initials={memberInitials[0]} index={0} />
-          <Monogram initials={memberInitials[1]} index={1} />
+          <Monogram avatarId={memberAvatars?.[0]} initials={memberInitials[0]} index={0} />
+          <Monogram avatarId={memberAvatars?.[1]} initials={memberInitials[1]} index={1} />
         </div>
       )}
 

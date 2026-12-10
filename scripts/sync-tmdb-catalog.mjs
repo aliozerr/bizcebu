@@ -3,6 +3,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { createClient } from "@supabase/supabase-js";
 
+import { moodsFromGenres } from "./backfill-moods.mjs";
+
 const TMDB_KEY = process.env.TMDB_API_KEY;
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -61,15 +63,7 @@ const THEMES = [
 ];
 
 function deriveMoods(genreIds) {
-  const s = new Set(genreIds);
-  const moods = new Set();
-  if (s.has(35)) moods.add("hafif");
-  if (s.has(53) || s.has(27) || s.has(80) || s.has(9648) || s.has(28) || s.has(10759)) moods.add("gerilim");
-  if (s.has(10749)) moods.add("romantik");
-  if (s.has(18) || s.has(36) || s.has(10752) || s.has(99)) moods.add("dram");
-  if (s.has(16) || s.has(10751) || s.has(10762) || s.has(12) || s.has(14)) moods.add("ailece");
-  if (moods.size === 0) moods.add("dram");
-  return [...moods];
+  return moodsFromGenres(genreIds.map(id => GENRE_TR[id]));
 }
 
 function firstSentence(text) {
@@ -353,7 +347,7 @@ async function main() {
         vote_average: item.vote_average,
         vote_count: item.vote_count ?? 0,
         original_language: item.original_language || null,
-        normalized_genres: genres.length ? genres.slice(0, 3) : ["Dram"],
+        normalized_genres: genres.length ? genres : ["Dram"],
         mood_tags: deriveMoods(genreIds),
         tr_flatrate_providers: Object.keys(providerMeta).sort(),
         provider_meta: providerMeta,

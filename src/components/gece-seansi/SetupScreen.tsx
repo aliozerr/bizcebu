@@ -5,6 +5,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  DEFAULT_DECK_SIZE,
+  DECK_SIZE_OPTIONS,
+  type AvatarId,
+  type DeckSize,
   MOOD_OPTIONS,
   TR_PROVIDERS,
   type GuestProfile,
@@ -14,6 +18,8 @@ import {
   type RoomSnapshot,
 } from "@/types/bizcebu";
 import { ArchMark, HeroArches } from "./ArchMark";
+
+import { AvatarBadge, AvatarPicker } from "./AvatarBadge";
 
 const formatOptions: ReadonlyArray<{ id: MediaFormat; label: string }> = [
   { id: "movie", label: "Film" },
@@ -114,6 +120,22 @@ export function NicknameField({
   );
 }
 
+export function DeckSizeField({ deckSize, onChange }: { deckSize: DeckSize; onChange: (size: DeckSize) => void }) {
+  return (
+    <fieldset className="gs-field gs-deck-size">
+      <legend>Deste boyutu <output>{deckSize} yapım</output></legend>
+      <input className="gs-slider" type="range" min={0} max={3} step={1}
+        value={DECK_SIZE_OPTIONS.indexOf(deckSize)} aria-label="Deste boyutu" aria-valuetext={`${deckSize} yapım`}
+        onChange={event => onChange(DECK_SIZE_OPTIONS[event.target.valueAsNumber])} />
+      <div className="gs-slider-steps">
+        {DECK_SIZE_OPTIONS.map(size => (
+          <button key={size} type="button" aria-pressed={size === deckSize} onClick={() => onChange(size)}>{size}</button>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
 export default function SetupScreen() {
   const router = useRouter();
   const edited = useRef(new Set<string>());
@@ -122,6 +144,8 @@ export default function SetupScreen() {
   const [providers, setProviders] = useState<ProviderId[]>(["netflix", "prime"]);
   const [mood, setMood] = useState<MoodId | null>(null);
   const [shortRuntime, setShortRuntime] = useState(false);
+  const [avatarId, setAvatarId] = useState<AvatarId | null>(null);
+  const [deckSize, setDeckSize] = useState<DeckSize>(DEFAULT_DECK_SIZE);
   const [nickname, setNickname] = useState("");
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [sending, setSending] = useState(false);
@@ -139,6 +163,8 @@ export default function SetupScreen() {
     )
       .then(({ profile }) => {
         if (!mounted) return;
+        if (!edited.current.has("avatar")) setAvatarId(profile.avatarId ?? null);
+        if (!edited.current.has("deck")) setDeckSize(profile.preferredDeckSize ?? DEFAULT_DECK_SIZE);
         setRecentSpace(profile.recentSpace);
         if (!edited.current.has("format")) setFormat(profile.preferredFormat);
         if (!edited.current.has("providers")) setProviders(profile.selectedProviders);
@@ -183,6 +209,8 @@ export default function SetupScreen() {
             selectedMood: mood ?? undefined,
             preferShortRuntime: shortRuntime,
             nickname: nickname.trim() || undefined,
+            avatarId,
+            deckSize,
             pairSpaceId,
           }),
         },
@@ -205,7 +233,8 @@ export default function SetupScreen() {
     <>
       <span className="gs-faces" aria-hidden="true">
         {recentSpace.displayLabel.split(/\s*&\s*/).slice(0, 2).map((name, index) => (
-          <span key={index}>{name.trim().charAt(0).toLocaleUpperCase("tr-TR")}</span>
+          <AvatarBadge key={index} size="sm" tone={index === 0 ? "primary" : "secondary"}
+            avatarId={recentSpace.memberAvatars?.[index]} fallbackInitial={name} />
         ))}
       </span>
       <span>
@@ -321,6 +350,11 @@ export default function SetupScreen() {
           </span>
         </label>
 
+        <DeckSizeField deckSize={deckSize} onChange={value => {
+          edited.current.add("deck");
+          setDeckSize(value);
+        }} />
+
         <NicknameField
           value={nickname}
           onChange={(value) => {
@@ -328,6 +362,10 @@ export default function SetupScreen() {
             setNickname(value);
           }}
         />
+        <AvatarPicker value={avatarId} fallbackInitial={nickname.trim() || "A"} onChange={value => {
+          edited.current.add("avatar");
+          setAvatarId(value);
+        }} />
       </form>
 
       <footer className="gs-footer">

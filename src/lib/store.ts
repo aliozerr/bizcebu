@@ -5,14 +5,17 @@ import { join, resolve } from "node:path";
 import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { catalog } from "./catalog-data";
-import type { CatalogItem, GuestProfile, MatchRecord, MediaFormat, MoodId, ProviderId, RoomSnapshot, SwipeDecision } from "../types/bizcebu";
+import { DEFAULT_DECK_SIZE } from "../types/bizcebu";
+import type { AvatarId, DeckSize, CatalogItem, GuestProfile, MatchRecord, MediaFormat, MoodId, ProviderId, RoomSnapshot, SwipeDecision } from "../types/bizcebu";
 
 const providers = z.array(z.enum(["netflix", "prime", "disney", "max", "mubi", "gain", "tod", "tabii"])).min(1).max(8)
   .transform(ids => [...new Set(ids)]);
 const format = z.enum(["both", "movie", "tv"]);
-const mood = z.enum(["hafif", "gerilim", "romantik", "dram", "ailece"]).nullable();
-const nickname = z.string().trim().min(1).max(32);
-const preferences = z.object({ mediaFormat: format, selectedProviders: providers, selectedMood: mood.optional(), preferShortRuntime: z.boolean() });
+const mood = z.enum(["hafif", "aksiyon", "bilimkurgu", "gerilim", "polisiye", "romantik", "dram", "korku", "animasyon", "ailece"]).nullable();
+const nickname = z.string().trim().max(32);
+const avatarEnum = z.enum(["hilal", "yildiz", "kedi", "tilki", "plak", "fincan", "gozluk", "cicek"]).nullable().optional();
+const deckSizeSchema = z.union([z.literal(32), z.literal(64), z.literal(128), z.literal(256)]).optional();
+const preferences = z.object({ deckSize: deckSizeSchema, mediaFormat: format, selectedProviders: providers, selectedMood: mood.optional(), preferShortRuntime: z.boolean() });
 const singleSwipe = z.object({
   mediaId: z.number().int().positive().safe(),
   roundNumber: z.number().int().min(1).max(32767),
@@ -21,9 +24,9 @@ const singleSwipe = z.object({
 }).strict();
 export const schemas = {
   profile: z.object({}), read: z.object({}),
-  patch: z.object({ nickname: nickname.optional(), selectedProviders: providers.optional(), preferredFormat: format.optional(), preferShortRuntime: z.boolean().optional() }).strict(),
-  create: preferences.extend({ nickname: nickname.optional(), pairSpaceId: z.string().uuid().nullable().optional() }).strict(),
-  join: z.object({ nickname: nickname.optional(), selectedProviders: providers.optional() }).strict(),
+  patch: z.object({ deckSize: deckSizeSchema, avatarId: avatarEnum, nickname: nickname.optional(), selectedProviders: providers.optional(), preferredFormat: format.optional(), preferShortRuntime: z.boolean().optional() }).strict(),
+  create: preferences.extend({ avatarId: avatarEnum, nickname: nickname.optional(), pairSpaceId: z.string().uuid().nullable().optional() }).strict(),
+  join: z.object({ avatarId: avatarEnum, nickname: nickname.optional(), selectedProviders: providers.optional() }).strict(),
   round: preferences.partial().strict(),
   swipe: z.union([singleSwipe, z.object({ ops: z.array(singleSwipe).min(1).max(30) }).strict()]),
   shortlist: z.object({ matchId: z.string().uuid(), shortlisted: z.boolean().optional(), watchedTogether: z.boolean().optional() }).strict()
@@ -31,11 +34,11 @@ export const schemas = {
 export type Action = keyof typeof schemas;
 type Body = Partial<z.infer<typeof schemas.create> & z.infer<typeof schemas.patch> & z.infer<typeof schemas.shortlist>>;
 type Swipe = z.infer<typeof singleSwipe>;
-type Profile = { guest_id: string; nickname: string | null; selected_providers: ProviderId[]; preferred_format: MediaFormat; prefer_short_runtime: boolean };
+type Profile = { guest_id: string; nickname: string | null; selected_providers: string[]; preferred_format: MediaFormat; prefer_short_runtime: boolean };
 type Space = { id: string; cohort_key: string; member_guest_ids: string[]; display_label: string; last_room_code: string | null; total_sessions: number; last_active_at: string };
 type Room = {
   id: string; code: string; host_guest_id: string; pair_space_id: string | null; invited_space_id: string | null; media_format: MediaFormat;
-  selected_providers: ProviderId[]; selected_mood: MoodId | null; prefer_short_runtime: boolean; current_round: number; match_threshold: number;
+  selected_providers: string[]; selected_mood: MoodId | null; prefer_short_runtime: boolean; current_round: number; match_threshold: number;
   last_activity_at: string; expires_at: string; ordered_deck_ids: number[]
 };
 type Member = { room_id: string; guest_id: string; display_name: string; role: "host" | "guest"; joined_at: string };
@@ -47,7 +50,49 @@ type Match = {
 };
 type State = { profiles: Profile[]; spaces: Space[]; rooms: Room[]; members: Member[]; swipes: Vote[]; history: History[]; matches: Match[] };
 const day = 86_400_000;
-const ROUND_DECK_LIMIT = 60;
+function parseIdentity(raw?: string | null) {
+  const match = /^@(hilal|yildiz|kedi|tilki|plak|fincan|gozluk|cicek)\|(.*)$/s.exec(raw ?? "");
+  return { avatarId: match ? match[1] as AvatarId : null, displayName: match ? match[2] : raw ?? "" };
+}
+
+function parsePairLabel(label: string) {
+  const parts = label.split(" & ").map(parseIdentity);
+  return {
+    displayLabel: parts.map((part, i) => part.displayName || (i === 0 ? "Kurucu" : "Konuk")).join(" & "),
+    memberAvatars: parts.map(part => part.avatarId)
+  };
+}
+
+function decodeProviders(raw: string[]) {
+  const marker = raw.find(id => /^__deck:(32|64|128|256)$/.test(id));
+  return {
+    selectedProviders: raw.filter(id => !id.startsWith("__deck:")) as ProviderId[],
+    deckSize: marker ? Number(marker.slice(7)) as DeckSize : DEFAULT_DECK_SIZE
+  };
+}
+
+function encodeProviders(providers: ProviderId[], deckSize?: DeckSize) {
+  const clean = providers.filter(id => !id.startsWith("__deck:"));
+  return deckSize ? [...clean, `__deck:${deckSize}`] : clean;
+}
+
+function wireSettings(body: Body, previous: string[], previousNickname?: string | null) {
+  const { avatarId, nickname, deckSize, selectedProviders, ...rest } = body;
+  const stored = decodeProviders(previous);
+  let wiredNickname: string | undefined;
+  if (avatarId !== undefined || nickname !== undefined) {
+    const prev = parseIdentity(previousNickname);
+    const nextAvatar = avatarId === undefined ? prev.avatarId : avatarId;
+    const nextName = nickname === undefined ? prev.displayName : nickname;
+    wiredNickname = nextAvatar ? `@${nextAvatar}|${nextName.slice(0, 22)}` : nextName;
+  }
+  return {
+    ...rest,
+    nickname: wiredNickname,
+    selectedProviders: selectedProviders || deckSize
+      ? encodeProviders(selectedProviders ?? stored.selectedProviders, deckSize ?? stored.deckSize) : undefined
+  };
+}
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const newCode = () => Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join("");
 const messages: Record<string, [number, string]> = {
@@ -195,7 +240,7 @@ function prune(s: State, now: string) {
   for (const m of s.matches) if (m.room_id && expired.has(m.room_id)) m.room_id = null;
 }
 
-function localCommand(s: State, g: string, a: Action, code: string, b: Body, ops: Swipe[]) {
+function localCommand(s: State, g: string, a: Action, code: string, settings: Body, ops: Swipe[]) {
   const now = new Date().toISOString(), expiry = new Date(Date.now() + 90 * day).toISOString();
   prune(s, now);
   let profile = s.profiles.find(p => p.guest_id === g);
@@ -203,6 +248,8 @@ function localCommand(s: State, g: string, a: Action, code: string, b: Body, ops
     profile = { guest_id: g, nickname: null, selected_providers: ["netflix", "prime"], preferred_format: "both", prefer_short_runtime: false };
     s.profiles.push(profile);
   }
+  const previous = a === "round" ? s.rooms.find(r => r.code === code)?.selected_providers : profile.selected_providers;
+  const b = wireSettings(settings, previous ?? [], profile.nickname);
   if (["patch", "create", "join"].includes(a)) {
     profile.nickname = b.nickname ?? profile.nickname;
     profile.selected_providers = b.selectedProviders ?? profile.selected_providers;
@@ -275,11 +322,13 @@ function localCommand(s: State, g: string, a: Action, code: string, b: Body, ops
 
 function projectProfile(s: State, p: Profile): GuestProfile {
   const recent = s.spaces.filter(pair => pair.member_guest_ids.includes(p.guest_id)).sort((a, b) => b.last_active_at.localeCompare(a.last_active_at))[0];
+  const identity = parseIdentity(p.nickname);
+  const { selectedProviders, deckSize } = decodeProviders(p.selected_providers);
   return {
-    guestId: p.guest_id, nickname: p.nickname, selectedProviders: p.selected_providers, preferredFormat: p.preferred_format,
+    guestId: p.guest_id, nickname: identity.displayName || null, avatarId: identity.avatarId, preferredDeckSize: deckSize, selectedProviders, preferredFormat: p.preferred_format,
     preferShortRuntime: p.prefer_short_runtime, watchedCount: s.history.filter(h => h.guest_id === p.guest_id).length,
     recentSpace: recent ? {
-      id: recent.id, displayLabel: recent.display_label, lastRoomCode: recent.last_room_code, totalSessions: recent.total_sessions,
+      id: recent.id, ...parsePairLabel(recent.display_label), lastRoomCode: recent.last_room_code, totalSessions: recent.total_sessions,
       matchCount: s.matches.filter(m => m.pair_space_id === recent.id).length, lastActiveAt: recent.last_active_at
     } : null
   };
@@ -300,17 +349,20 @@ function projectResponse(s: State, p: Profile, r: Room, items: CatalogItem[], st
   const watched = self ? roomWatched(s, r) : new Set<number>();
   const orderedIds = self ? orderDeck(s, r, r.ordered_deck_ids.filter(id => byId.has(id) && !watched.has(id)), byId) : [];
   const swipedSet = new Set(mine.map(v => v.media_id));
-  const baseSlice = orderedIds.slice(0, ROUND_DECK_LIMIT);
+  const { selectedProviders, deckSize } = decodeProviders(r.selected_providers);
+  const identity = parseIdentity(p.nickname);
+  const baseSlice = orderedIds.slice(0, deckSize);
   const baseSet = new Set(baseSlice);
   const extraSwiped = [...swipedSet].filter(id => !watched.has(id) && !baseSet.has(id) && byId.has(id));
-  const roundIds = [...baseSlice.slice(0, Math.max(0, ROUND_DECK_LIMIT - extraSwiped.length)), ...extraSwiped];
+  const roundIds = [...baseSlice.slice(0, Math.max(0, deckSize - extraSwiped.length)), ...extraSwiped.slice(0, deckSize)];
   const room: RoomSnapshot = {
-    id: self ? r.id : r.code, code: r.code, pairSpaceId: pair?.id ?? null, pairLabel: pair?.display_label ?? null,
-    pairHistoryLinkedCount: matches.filter(m => m.roomId !== r.id).length, mediaFormat: r.media_format, selectedProviders: r.selected_providers,
+    id: self ? r.id : r.code, code: r.code, pairSpaceId: pair?.id ?? null, pairLabel: pair ? parsePairLabel(pair.display_label).displayLabel : null,
+    pairHistoryLinkedCount: matches.filter(m => m.roomId !== r.id).length, mediaFormat: r.media_format, selectedProviders, deckSize,
     selectedMood: r.selected_mood, preferShortRuntime: r.prefer_short_runtime, matchThreshold: r.match_threshold, currentRound: r.current_round,
     isStaleForNewRound: Date.now() - Date.parse(r.last_activity_at) > 6 * 3600000, selfRole: self?.role ?? "visitor", selfGuestId: p.guest_id,
-    selfNickname: p.nickname, members: members.map(m => ({
-      guestId: self ? m.guest_id : m.role, role: m.role, joinedAt: m.joined_at, displayName: m.display_name,
+    selfNickname: identity.displayName || null, selfAvatarId: identity.avatarId, members: members.map(m => ({
+      guestId: self ? m.guest_id : m.role, role: m.role, joinedAt: m.joined_at, avatarId: parseIdentity(m.display_name).avatarId,
+      displayName: parseIdentity(m.display_name).displayName || (m.role === "host" ? "Kurucu" : "Konuk"),
       isSelf: m === self, swipedCount: votes.filter(v => v.guest_id === m.guest_id).length
     })),
     deck: Array.from(roundIds).flatMap(id => byId.get(id) ?? []),
@@ -374,7 +426,7 @@ export async function dispatch(
 ) {
   const body = action === "swipe" ? schemas.swipe.parse(input) : null;
   const ops = body ? ("ops" in body ? body.ops : [body]) : [];
-  const settings = action === "swipe" ? {} : schemas[action].parse(input);
+  const settings: Body = action === "swipe" ? {} : schemas[action].parse(input);
   code = action === "create" ? newCode() : code.toUpperCase();
   if (!["create", "profile", "patch"].includes(action) && !/^[A-HJ-NP-Z2-9]{6}$/.test(code)) fail("room_missing");
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -384,17 +436,26 @@ export async function dispatch(
     realtime: { timeout: 1500, disconnectOnEmptyChannelsAfterMs: 0 },
   });
 
-  async function requestState(payload: Body | Swipe): Promise<RpcState> {
+  async function requestState(payload: ReturnType<typeof wireSettings> | Swipe | Record<string, never>, command: Action = action): Promise<RpcState> {
     for (let attempt = 0; ; attempt++) {
-      const { data, error } = await db.rpc("bizcebu_request", { p_guest: guest, p_action: action, p_code: code || null, p_body: payload });
+      const { data, error } = await db.rpc("bizcebu_request", { p_guest: guest, p_action: command, p_code: command === "profile" ? null : code || null, p_body: payload });
       if (!error) return data as RpcState;
-      if (action === "create" && error.code === "23505" && attempt < 4) { code = newCode(); continue; }
+      if (command === "create" && error.code === "23505" && attempt < 4) { code = newCode(); continue; }
       if (Object.hasOwn(messages, error.message)) fail(error.message);
       throw new Error("Supabase işlem hatası: " + error.code);
     }
   }
 
-  const state = ops.length > 1 ? await submitBatch(ops, requestState) : await requestState(ops[0] ?? settings);
+  let previous: string[] = [];
+  let previousNickname: string | null | undefined;
+  const needsProviders = Boolean((settings.selectedProviders || settings.deckSize) && (!settings.selectedProviders || !settings.deckSize));
+  const needsIdentity = (settings.avatarId !== undefined) !== (settings.nickname !== undefined);
+  if (needsProviders || needsIdentity) {
+    const existing = await requestState({}, action === "round" ? "read" : "profile");
+    previous = action === "round" ? existing.rooms[0].selected_providers : existing.profiles[0].selected_providers;
+    previousNickname = existing.profiles[0]?.nickname;
+  }
+  const state = ops.length > 1 ? await submitBatch(ops, requestState) : await requestState(ops[0] ?? wireSettings(settings, previous, previousNickname));
   if (action === "profile" || action === "patch") return { profile: projectProfile(state, state.profiles[0]) };
   const r = state.rooms[0];
   const response = projectResponse(state, state.profiles[0], r, state.catalogRows.map(fromRow), "supabase", action, state.matchId);

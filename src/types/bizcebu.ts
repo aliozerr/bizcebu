@@ -10,7 +10,43 @@ export type ProviderId =
 
 export type MediaFormat = "movie" | "tv" | "both";
 
-export type MoodId = "hafif" | "gerilim" | "romantik" | "dram" | "ailece";
+export type MoodId =
+  | "hafif"
+  | "aksiyon"
+  | "bilimkurgu"
+  | "gerilim"
+  | "polisiye"
+  | "romantik"
+  | "dram"
+  | "korku"
+  | "animasyon"
+  | "ailece";
+
+export type AvatarId =
+  | "hilal"
+  | "yildiz"
+  | "kedi"
+  | "tilki"
+  | "plak"
+  | "fincan"
+  | "gozluk"
+  | "cicek";
+
+export type DeckSize = 32 | 64 | 128 | 256;
+
+export const DECK_SIZE_OPTIONS: readonly DeckSize[] = [32, 64, 128, 256] as const;
+export const DEFAULT_DECK_SIZE: DeckSize = 64;
+
+export const AVATAR_OPTIONS: readonly { id: AvatarId; label: string }[] = [
+  { id: "hilal", label: "Hilal" },
+  { id: "yildiz", label: "Yıldız" },
+  { id: "kedi", label: "Kedi" },
+  { id: "tilki", label: "Tilki" },
+  { id: "plak", label: "Plak" },
+  { id: "fincan", label: "Fincan" },
+  { id: "gozluk", label: "Gözlük" },
+  { id: "cicek", label: "Kamelya" },
+] as const;
 
 export type SwipeDecision = "like" | "pass" | "watched";
 
@@ -83,9 +119,14 @@ export const TR_PROVIDERS: readonly ProviderDefinition[] = [
 
 export const MOOD_OPTIONS: readonly { id: MoodId; label: string }[] = [
   { id: "hafif", label: "Hafif" },
+  { id: "aksiyon", label: "Aksiyon" },
+  { id: "bilimkurgu", label: "Bilimkurgu" },
   { id: "gerilim", label: "Gerilim" },
+  { id: "polisiye", label: "Polisiye" },
   { id: "romantik", label: "Romantik" },
   { id: "dram", label: "Dram" },
+  { id: "korku", label: "Korku" },
+  { id: "animasyon", label: "Animasyon" },
   { id: "ailece", label: "Ailece" },
 ] as const;
 
@@ -144,6 +185,7 @@ export interface MediaDetailsExtra {
 export interface RecentPairSpace {
   id: string;
   displayLabel: string;
+  memberAvatars?: (AvatarId | null)[];
   lastRoomCode: string | null;
   totalSessions: number;
   matchCount: number;
@@ -153,9 +195,11 @@ export interface RecentPairSpace {
 export interface GuestProfile {
   guestId: string;
   nickname: string | null;
+  avatarId?: AvatarId | null;
   selectedProviders: ProviderId[];
   preferredFormat: MediaFormat;
   preferShortRuntime: boolean;
+  preferredDeckSize?: DeckSize;
   watchedCount: number;
   recentSpace: RecentPairSpace | null;
 }
@@ -163,6 +207,7 @@ export interface GuestProfile {
 export interface RoomMember {
   guestId: string;
   displayName: string;
+  avatarId?: AvatarId | null;
   role: "host" | "guest";
   joinedAt: string;
   isSelf?: boolean;
@@ -192,12 +237,14 @@ export interface RoomSnapshot {
   selectedProviders: ProviderId[];
   selectedMood: MoodId | null;
   preferShortRuntime: boolean;
+  deckSize?: DeckSize;
   matchThreshold: number;
   currentRound: number;
   isStaleForNewRound: boolean;
   selfRole: "host" | "guest" | "visitor";
   selfGuestId: string;
   selfNickname: string | null;
+  selfAvatarId?: AvatarId | null;
   members: RoomMember[];
   deck: CatalogItem[];
   mySwipedIds: number[];
