@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  DEFAULT_DECK_SIZE,
+  DEFAULT_DECK_SIZE, GROUP_SIZE_OPTIONS, DEFAULT_GROUP_SIZE, type GroupSize,
   DECK_SIZE_OPTIONS,
   type AvatarId,
   type DeckSize,
@@ -17,42 +17,19 @@ import {
   type ProviderId,
   type RoomSnapshot,
 } from "@/types/bizcebu";
-import { ArchMark, HeroArches } from "./ArchMark";
+import { HeroArches } from "./ArchMark";
+import { requestJson, SessionHeader } from "./session-chrome";
 
-import { AvatarBadge, AvatarPicker } from "./AvatarBadge";
+export { requestJson, SessionHeader } from "./session-chrome";
+
+import { ScrollRail } from "./ScrollRail";
+import { normalizeAvatar, AvatarBadge, AvatarPicker } from "./AvatarBadge";
 
 const formatOptions: ReadonlyArray<{ id: MediaFormat; label: string }> = [
   { id: "movie", label: "Film" },
   { id: "tv", label: "Dizi" },
   { id: "both", label: "İkisi" },
 ];
-
-export async function requestJson<T>(
-  url: string,
-  options: RequestInit,
-  errorMessage: string,
-): Promise<T> {
-  const response = await fetch(url, { cache: "no-store", ...options });
-  if (response.ok) return response.json();
-
-  const body = await response.json().catch(() => null);
-  const message = body?.error ?? body?.message;
-  throw new Error(
-    response.status < 500 && typeof message === "string" ? message : errorMessage,
-  );
-}
-
-export function SessionHeader({ label }: { label: string }) {
-  return (
-    <header className="gs-mast">
-      <Link href="/" className="gs-wordmark">
-        <ArchMark className="gs-mark" />
-        Bizce Bu
-      </Link>
-      <span className="gs-mast-note">{label}</span>
-    </header>
-  );
-}
 
 export function ProviderField({
   label,
@@ -143,7 +120,7 @@ export default function SetupScreen() {
   const [format, setFormat] = useState<MediaFormat>("both");
   const [providers, setProviders] = useState<ProviderId[]>(["netflix", "prime"]);
   const [mood, setMood] = useState<MoodId | null>(null);
-  const [shortRuntime, setShortRuntime] = useState(false);
+  const [maxMembers, setMaxMembers] = useState<GroupSize>(DEFAULT_GROUP_SIZE);
   const [avatarId, setAvatarId] = useState<AvatarId | null>(null);
   const [deckSize, setDeckSize] = useState<DeckSize>(DEFAULT_DECK_SIZE);
   const [nickname, setNickname] = useState("");
@@ -163,12 +140,11 @@ export default function SetupScreen() {
     )
       .then(({ profile }) => {
         if (!mounted) return;
-        if (!edited.current.has("avatar")) setAvatarId(profile.avatarId ?? null);
+        if (!edited.current.has("avatar")) setAvatarId(normalizeAvatar(profile.avatarId));
         if (!edited.current.has("deck")) setDeckSize(profile.preferredDeckSize ?? DEFAULT_DECK_SIZE);
         setRecentSpace(profile.recentSpace);
         if (!edited.current.has("format")) setFormat(profile.preferredFormat);
         if (!edited.current.has("providers")) setProviders(profile.selectedProviders);
-        if (!edited.current.has("duration")) setShortRuntime(profile.preferShortRuntime);
         if (!edited.current.has("nickname")) setNickname(profile.nickname ?? "");
       })
       .catch(() => {
@@ -207,8 +183,12 @@ export default function SetupScreen() {
             mediaFormat: format,
             selectedProviders: providers,
             selectedMood: mood ?? undefined,
-            preferShortRuntime: shortRuntime,
-            nickname: nickname.trim() || undefined,
+            preferShortRuntime: false,
+            maxMembers:
+              pairSpaceId && recentSpace && !(typeof edited !== "undefined" && edited.current.has("capacity"))
+                ? Math.min(6, Math.max(2, recentSpace.memberAvatars?.length ?? maxMembers))
+                : maxMembers,
+            nickname: nickname.trim(),
             avatarId,
             deckSize,
             pairSpaceId,
@@ -228,11 +208,10 @@ export default function SetupScreen() {
     void openRoom();
   }
 
-  const durationLabel = format === "tv" ? "≤ 35 dk bölüm" : "<100 dk";
   const recentContent = recentSpace && (
     <>
       <span className="gs-faces" aria-hidden="true">
-        {recentSpace.displayLabel.split(/\s*&\s*/).slice(0, 2).map((name, index) => (
+        {recentSpace.displayLabel.split(recentSpace.displayLabel.includes(" & ") ? /\s*&\s*/ : /\s*,\s*/).filter(Boolean).slice(0, 3).map((name, index) => (
           <AvatarBadge key={index} size="sm" tone={index === 0 ? "primary" : "secondary"}
             avatarId={recentSpace.memberAvatars?.[index]} fallbackInitial={name} />
         ))}
@@ -301,6 +280,25 @@ export default function SetupScreen() {
           </div>
         </fieldset>
 
+        <fieldset className="gs-field">
+          <legend>Kaç kişiyiz?</legend>
+          <div className="gs-group-row">{GROUP_SIZE_OPTIONS.map(size => (
+            <label className="gs-choice" key={size}>
+              <input
+                type="radio"
+                name="capacity"
+                checked={maxMembers === size}
+                onChange={() => {
+                  edited.current.add("capacity");
+                  setMaxMembers(size);
+                }}
+              />
+              {size}
+            </label>
+          ))}</div>
+          <p className="gs-small gs-provider-note">Link en fazla {maxMembers} kişiye açıktır · Ortak eşleşme için herkesin beğenisi gerekir</p>
+        </fieldset>
+
         <ProviderField
           label="Hangi platformlar?"
           value={providers}
@@ -312,9 +310,9 @@ export default function SetupScreen() {
 
         <fieldset className="gs-field">
           <legend>Bu gecenin modu <span className="gs-optional">İsteğe bağlı</span></legend>
-          <div className="gs-moods">
+          <ScrollRail className="gs-moods" label="Bu gecenin modu" selectedKey={mood}>
             {MOOD_OPTIONS.map((option) => (
-              <label className="gs-choice" key={option.id}>
+              <label className="gs-choice" data-selected={mood === option.id ? "true" : undefined} key={option.id}>
                 <input
                   type="checkbox"
                   name="mood"
@@ -325,30 +323,8 @@ export default function SetupScreen() {
                 {option.label}
               </label>
             ))}
-          </div>
+          </ScrollRail>
         </fieldset>
-
-        <label className="gs-duration">
-          <span>
-            <strong>{durationLabel}</strong>
-            {format === "both" && (
-              <span id="gs-short-note" className="gs-small">Dizilerde ≤ 35 dk bölüm</span>
-            )}
-          </span>
-          <span className="gs-switch">
-            <input
-              type="checkbox"
-              role="switch"
-              aria-label={durationLabel}
-              aria-describedby={format === "both" ? "gs-short-note" : undefined}
-              checked={shortRuntime}
-              onChange={(event) => {
-                edited.current.add("duration");
-                setShortRuntime(event.target.checked);
-              }}
-            />
-          </span>
-        </label>
 
         <DeckSizeField deckSize={deckSize} onChange={value => {
           edited.current.add("deck");

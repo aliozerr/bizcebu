@@ -23,7 +23,7 @@ export async function getOrCreateGuestId(request: NextRequest): Promise<string> 
   if (token) {
     const [id, expires, mac, ...extra] = token.split(".");
     const now = Math.floor(Date.now() / 1000);
-    if (uuid.test(id) && /^\d{10}$/.test(expires) && Number(expires) > now && Number(expires) <= now + maxAge &&
+    if (uuid.test(id) && /^\d{10}$/.test(expires) && Number(expires) > now && Number(expires) <= now + maxAge + 300 &&
       /^[A-Za-z0-9_-]{43}$/.test(mac) && extra.length === 0) {
       const expected = await signature(id + "." + expires);
       if (timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) return id;
@@ -47,9 +47,15 @@ export async function apiRequest(request: NextRequest, action: Action, code?: st
     let body: unknown = {};
     if (request.method !== "GET") {
       const origin = request.headers.get("origin");
-      if (origin && origin !== request.nextUrl.origin && origin !== process.env.NEXT_PUBLIC_SITE_URL)
+      const siteOrigin = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/+$/, "");
+      if (origin && origin !== request.nextUrl.origin && origin !== siteOrigin)
         return NextResponse.json({ error: "İstek kaynağı geçersiz." }, { status: 403, headers });
+      const contentLength = Number(request.headers.get("content-length") ?? "0");
+      if (Number.isFinite(contentLength) && contentLength > 65_536)
+        return NextResponse.json({ error: "İstek gövdesi çok büyük." }, { status: 413, headers });
       const raw = await request.text();
+      if (Buffer.byteLength(raw, "utf8") > 65_536)
+        return NextResponse.json({ error: "İstek gövdesi çok büyük." }, { status: 413, headers });
       if (raw) {
         try { body = JSON.parse(raw); }
         catch { return NextResponse.json({ error: "Geçersiz JSON." }, { status: 400, headers }); }

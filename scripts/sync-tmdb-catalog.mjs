@@ -3,7 +3,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { createClient } from "@supabase/supabase-js";
 
-import { moodsFromGenres } from "./backfill-moods.mjs";
+import { moodsFromGenres } from "../src/lib/catalog-data.ts";
 
 const TMDB_KEY = process.env.TMDB_API_KEY;
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -23,7 +23,7 @@ const CONCURRENCY = 8;
 const BATCH_SIZE = 150;
 const READ_PAGE_SIZE = 500;
 const DETAIL_PARAMS = { append_to_response: "videos", include_video_language: "tr,en" };
-const CATALOG_COLUMNS = "id, tmdb_id, media_type, poster_path, tr_flatrate_providers, provider_meta";
+const CATALOG_COLUMNS = "id, tmdb_id, media_type, poster_path, tr_flatrate_providers, provider_meta, normalized_genres, vote_average, vote_count, mood_tags";
 const table = () => db.from("tr_media_catalog");
 
 // Keşif ayarları: [popüler sayfa sayısı, puana göre sayfa sayısı, en az oy].
@@ -62,9 +62,6 @@ const THEMES = [
   { bg: "#4e3528", accent: "#e4b38b", ink: "#fff2dd", motif: "desert" },
 ];
 
-function deriveMoods(genreIds) {
-  return moodsFromGenres(genreIds.map(id => GENRE_TR[id]));
-}
 
 function firstSentence(text) {
   const cleaned = text.replace(/\s+/g, " ").trim();
@@ -250,6 +247,8 @@ async function main() {
       updated_at: new Date().toISOString(),
     }).eq("id", row.id);
     if (error) throw error;
+    row.vote_average = detail.vote_average ?? 0;
+    row.vote_count = detail.vote_count ?? 0;
     return true;
   });
 
@@ -296,14 +295,18 @@ async function main() {
   collectDiscovery(discovered, jobs, pages);
 
   const changes = [];
-  const newEntries = [];
-  for (const [key, entry] of discovered) {
-    const existingRow = existingByKey.get(key);
-    if (!existingRow) newEntries.push(entry);
-    else {
-      const patch = providerPatch(existingRow, entry);
-      if (patch) changes.push({ id: existingRow.id, patch });
+  const newEntries = [...discovered].filter(([key]) => !existingByKey.has(key)).map(([, entry]) => entry);
+  for (const row of existing) {
+    const entry = discovered.get(mediaKey(row.media_type, row.tmdb_id));
+    const patch = entry ? providerPatch(row, entry) ?? {} : {};
+    const average = entry?.item.vote_average ?? row.vote_average;
+    const votes = entry?.item.vote_count ?? row.vote_count;
+    if (average !== row.vote_average || votes !== row.vote_count) {
+      Object.assign(patch, { vote_average: average, vote_count: votes });
     }
+    const tags = moodsFromGenres(row.normalized_genres ?? [], row.media_type, row.tmdb_id, average, votes);
+    if (JSON.stringify(tags) !== JSON.stringify(row.mood_tags)) patch.mood_tags = tags;
+    if (Object.keys(patch).length) changes.push({ id: row.id, patch });
   }
   await updateProviders(changes);
   console.log(`Keşif: ${jobs.length} sorgu, ${discovered.size} aday, ${newEntries.length} yeni aday.`);
@@ -348,7 +351,7 @@ async function main() {
         vote_count: item.vote_count ?? 0,
         original_language: item.original_language || null,
         normalized_genres: genres.length ? genres : ["Dram"],
-        mood_tags: deriveMoods(genreIds),
+        mood_tags: moodsFromGenres(genres, mediaType, item.id, item.vote_average, item.vote_count),
         tr_flatrate_providers: Object.keys(providerMeta).sort(),
         provider_meta: providerMeta,
         poster_theme: THEMES[Math.abs(item.id) % THEMES.length],
@@ -371,7 +374,7 @@ async function main() {
     .map(platform => [platform, catalog.filter(row => row.tr_flatrate_providers?.includes(platform)).length]));
   console.log(JSON.stringify({
     enrichedSeeds: enriched.filter(Boolean).length,
-    updatedProviders: changes.length,
+    updatedCatalogRows: changes.length,
     newlyUpserted,
     rejectedDetails,
     totalCatalogRows: catalog.length,

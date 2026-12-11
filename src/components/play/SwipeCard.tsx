@@ -89,8 +89,20 @@ export function SwipeCardBack({
   const details = loaded?.key === mediaKey ? loaded.details : mediaCache.get(mediaKey);
 
   useEffect(() => {
-    if (!canLoad || mediaCache.has(mediaKey)) return;
+    if (!canLoad) return;
+    const cached = mediaCache.get(mediaKey);
+    if (cached) {
+      mediaCache.delete(mediaKey);
+      mediaCache.set(mediaKey, cached);
+      return;
+    }
     const controller = new AbortController();
+    let disposed = false;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 10_000);
     setFailedKey(undefined);
 
     async function loadDetails() {
@@ -98,17 +110,29 @@ export function SwipeCardBack({
         const response = await fetch(`/api/media/${item.mediaType}/${item.tmdbId}`, { signal: controller.signal });
         if (!response.ok) throw new Error(`Media details: ${response.status}`);
         const { details }: { details: MediaExtra } = await response.json();
-        if (!controller.signal.aborted) {
+        if (!disposed && !controller.signal.aborted) {
+          mediaCache.delete(mediaKey);
+          while (mediaCache.size >= 48) {
+            const oldestKey = mediaCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            mediaCache.delete(oldestKey);
+          }
           mediaCache.set(mediaKey, details);
           setLoaded({ key: mediaKey, details });
         }
       } catch {
-        if (!controller.signal.aborted) setFailedKey(mediaKey);
+        if (!disposed && (timedOut || !controller.signal.aborted)) setFailedKey(mediaKey);
+      } finally {
+        clearTimeout(timer);
       }
     }
 
     void loadDetails();
-    return () => controller.abort();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [canLoad, item.mediaType, item.tmdbId, mediaKey]);
 
   const platformLabel = getPlatformActionLink(item, preferredProviders).providerLabel;

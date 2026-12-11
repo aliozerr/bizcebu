@@ -1,5 +1,5 @@
-import SetupScreen from "@/components/gece-seansi/SetupScreen";
+import IntroScreen from "@/components/gece-seansi/IntroScreen";
 
 export default function HomePage() {
-  return <SetupScreen />;
+  return <IntroScreen />;
 }

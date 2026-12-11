@@ -8,8 +8,9 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { toast } from "sonner";
 import { DEFAULT_DECK_SIZE, type AvatarId, type DeckSize, type ProviderId, type RoomSnapshot } from "@/types/bizcebu";
 import { HeroArches } from "./ArchMark";
-import { AvatarPicker } from "./AvatarBadge";
-import { DeckSizeField, NicknameField, ProviderField, requestJson, SessionHeader } from "./SetupScreen";
+import { normalizeAvatar, AvatarBadge, AvatarPicker } from "./AvatarBadge";
+import { requestJson, SessionHeader } from "./session-chrome";
+import { DeckSizeField, NicknameField, ProviderField } from "./SetupScreen";
 
 function RoomHero({ children }: { children: ReactNode }) {
   return (
@@ -121,7 +122,7 @@ export default function RoomEntryScreen({ code }: { code: string }) {
   const playPath = `${roomPath}/play`;
   const isVisitor = room?.selfRole === "visitor";
   const isStale = Boolean(room?.isStaleForNewRound && !isVisitor);
-  const isLobby = Boolean(room?.selfRole === "host" && room.members.length < 2 && !isStale);
+  const isLobby = Boolean(room?.selfRole === "host" && room.members.length < (room.maxMembers ?? 2) && !isStale);
   const shouldContinue = Boolean(room && !isVisitor && !isStale && !isLobby && !startedRound);
 
   useEffect(() => {
@@ -132,7 +133,7 @@ export default function RoomEntryScreen({ code }: { code: string }) {
       .then(({ room }) => {
         if (controller.signal.aborted) return;
         setRoom(room);
-        setAvatarId(room.selfAvatarId ?? null);
+        setAvatarId(normalizeAvatar(room.selfAvatarId));
         setDeckSize(room.deckSize ?? DEFAULT_DECK_SIZE);
         setNickname(room.selfNickname ?? "");
         setProviders(room.selectedProviders);
@@ -164,8 +165,8 @@ export default function RoomEntryScreen({ code }: { code: string }) {
           "Oda durumu güncellenemedi.",
         );
         if (controller.signal.aborted) return;
-        if (latest.members.length >= 2 || latest.isStaleForNewRound || latest.selfRole !== "host") {
-          setRoom(latest);
+        setRoom(latest);
+        if (latest.members.length >= (latest.maxMembers ?? 2) || latest.isStaleForNewRound || latest.selfRole !== "host") {
           setStartedRound(false);
           return;
         }
@@ -194,8 +195,8 @@ export default function RoomEntryScreen({ code }: { code: string }) {
     setSending(true);
     try {
       const body = action === "join"
-        ? { avatarId, nickname: nickname.trim() || undefined, selectedProviders: providers }
-        : { deckSize };
+        ? { avatarId, nickname: nickname.trim(), selectedProviders: providers }
+        : { deckSize, preferShortRuntime: false };
       const { room: updated } = await requestJson<{ room: RoomSnapshot }>(
         `${apiPath}/${action}`,
         {
@@ -241,6 +242,7 @@ export default function RoomEntryScreen({ code }: { code: string }) {
               >
                 Tekrar dene <ArrowRight size={20} strokeWidth={1.5} aria-hidden="true" />
               </button>
+              <Link className="gs-plain" href="/kurulum">Yeni oda kur</Link>
             </>
           ) : (
             <p role="status">{shouldContinue ? "Kartlar açılıyor…" : "Oda yükleniyor…"}</p>
@@ -252,24 +254,41 @@ export default function RoomEntryScreen({ code }: { code: string }) {
 
   if (isVisitor) {
     const host = room.members.find((member) => member.role === "host")?.displayName || "Arkadaşın";
+    const roomFull = room.members.length >= (room.maxMembers ?? 2);
 
     return (
       <main className="gs-stage gs-room">
         <SessionHeader label="Oda daveti" />
-        <RoomHero>{host} seni bu gece için <em>seçmeye çağırdı.</em></RoomHero>
-        <p className="gs-small mb-4 text-center">{room.deckSize ?? DEFAULT_DECK_SIZE} kart</p>
-        <form id="room-join" className="gs-form" onSubmit={join} onChange={() => setActionError("")}>
-          <ProviderField label="Ortak platformlar" value={providers} onChange={setProviders} />
-          <NicknameField value={nickname} onChange={setNickname} />
-          <AvatarPicker value={avatarId} onChange={setAvatarId} fallbackInitial={nickname.trim() || "A"} />
-        </form>
-        <footer className="gs-footer">
-          {actionError && <p className="gs-error" role="alert">{actionError}</p>}
-          <button className="gs-cta" type="submit" form="room-join" disabled={sending}>
-            {sending ? "Odaya katılıyor…" : "Kartlara geç"}
-            <ArrowRight size={20} strokeWidth={1.5} aria-hidden="true" />
-          </button>
-        </footer>
+        <RoomHero>
+          {roomFull ? <>Bu oda <em>doldu.</em></> : <>{host} seni bu gece için <em>seçmeye çağırdı.</em></>}
+        </RoomHero>
+        <p className="gs-small mb-4 text-center">
+          {room.members.length} / {room.maxMembers ?? 2} kişi · {room.deckSize ?? DEFAULT_DECK_SIZE} kart
+        </p>
+        {roomFull ? (
+          <div className="gs-entry-status">
+            <p role="status">Bu oda doldu. Yeni bir oda kurup arkadaşlarını davet edebilirsin.</p>
+            <Link className="gs-cta" href="/kurulum">
+              Yeni oda kur
+              <ArrowRight size={20} strokeWidth={1.5} aria-hidden="true" />
+            </Link>
+          </div>
+        ) : (
+          <>
+            <form id="room-join" className="gs-form" onSubmit={join} onChange={() => setActionError("")}>
+              <ProviderField label="Ortak platformlar" value={providers} onChange={setProviders} />
+              <NicknameField value={nickname} onChange={setNickname} />
+              <AvatarPicker value={avatarId} onChange={setAvatarId} fallbackInitial={nickname.trim() || "A"} />
+            </form>
+            <footer className="gs-footer">
+              {actionError && <p className="gs-error" role="alert">{actionError}</p>}
+              <button className="gs-cta" type="submit" form="room-join" disabled={sending}>
+                {sending ? "Odaya katılıyor…" : "Kartlara geç"}
+                <ArrowRight size={20} strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            </footer>
+          </>
+        )}
       </main>
     );
   }
@@ -312,17 +331,21 @@ export default function RoomEntryScreen({ code }: { code: string }) {
       <RoomHero>
         {startedRound ? <>Yeni tur <em>hazır.</em></> : <>Odan <em>hazır.</em></>}
       </RoomHero>
-      {isLobby && <p className="gs-live" role="status">Partnerin bekleniyor</p>}
-      <p className="gs-small mb-4 text-center">{room.deckSize ?? DEFAULT_DECK_SIZE} kart</p>
+      {isLobby && <p className="gs-live" role="status">{room.members.length} / {room.maxMembers ?? 2} kişi katıldı</p>}
+      <p className="gs-small mb-4 text-center">{room.maxMembers ?? 2} kişilik salon · {room.deckSize ?? DEFAULT_DECK_SIZE} kart</p>
+      <ul className="gs-members">{room.members.map(member => <li key={member.guestId}>
+        <AvatarBadge size="sm" avatarId={member.avatarId} fallbackInitial={member.displayName} /><span>{member.displayName}</span>
+      </li>)}</ul>
       <RoomShare code={room.code} />
-      {(startedRound || canPreview) && (
+      {(startedRound || canPreview || room.members.length >= 2) && (
         <footer className="gs-footer">
           <Link className="gs-plain gs-preview" href={playPath}>
-            {startedRound ? "Kartlara geç" : "Partnerin gelene kadar ilk kartlara göz at"}
+            Kartlara geç
             <ArrowRight size={17} strokeWidth={1.5} aria-hidden="true" />
           </Link>
         </footer>
       )}
+      <Link className="gs-plain" href="/kurulum">Yeni oda kur</Link>
     </main>
   );
 }

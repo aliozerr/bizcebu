@@ -6,14 +6,14 @@ import { useParams } from "next/navigation";
 import { QRCodeSVG } from "qrcode.react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { MatchReveal } from "@/components/play/MatchReveal";
+import { MatchReveal, type MatchRevealMember } from "@/components/play/MatchReveal";
 import { MatchView } from "@/components/play/MatchView";
 import { RoundReveal } from "@/components/play/RoundReveal";
 import { SwipeDeck } from "@/components/play/SwipeDeck";
 import { usePosterPreload } from "@/lib/use-poster-preload";
 import { useRoomRealtime } from "@/lib/use-room-realtime";
 import { AvatarBadge } from "@/components/gece-seansi/AvatarBadge";
-import type { AvatarId, CatalogItem, RoomSnapshot, SwipeDecision } from "@/types/bizcebu";
+import type { CatalogItem, RoomSnapshot, SwipeDecision } from "@/types/bizcebu";
 
 const iconButton = "grid size-10 shrink-0 place-items-center rounded-[3px] border border-[var(--line,#b4a09c55)] hover:border-[#e2bfc4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0cbd2]";
 const serif = "font-normal leading-none tracking-[-.045em] [font-family:var(--display,var(--font-playfair,Didot)),serif]";
@@ -28,9 +28,18 @@ type Mutation =
   | { endpoint: "shortlist"; body: { matchId: string; shortlisted: boolean } };
 
 function fingerprint(room: RoomSnapshot): string {
-  return [room.lastActivityAt, room.currentRound, room.activeMatch?.id, room.mySwipedIds.length,
-    room.watchedMediaIds.length, room.shortlist.length, room.members.map((member) => member.swipedCount).join(","),
-    room.pairHistoryLinkedCount, room.isStaleForNewRound].join("|");
+  return [
+    room.lastActivityAt,
+    room.currentRound,
+    room.activeMatch?.id,
+    [...room.mySwipedIds].sort((a, b) => a - b).join(","),
+    [...room.myLikedIds].sort((a, b) => a - b).join(","),
+    [...room.watchedMediaIds].sort((a, b) => a - b).join(","),
+    room.shortlist.length,
+    room.members.map((member) => member.swipedCount).join(","),
+    room.pairHistoryLinkedCount,
+    room.isStaleForNewRound,
+  ].join("|");
 }
 
 function foldSwipes(room: RoomSnapshot | undefined, pendingOps: PendingOp[]) {
@@ -74,20 +83,35 @@ function revealWasStored(key: string): boolean {
 }
 
 async function requestRoom(url: string, signal: AbortSignal, body?: Mutation["body"] | SwipePayload | { ops: SwipePayload[] }): Promise<RoomSnapshot> {
-  const response = await fetch(url, {
-    signal,
-    cache: "no-store",
-    ...(body === undefined ? {} : {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-  });
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data?.room) {
-    throw new Error(typeof data?.error === "string" ? data.error : "Salonla iletişim kurulamadı.");
+  const controller = new AbortController();
+  const abortFromParent = () => controller.abort(signal.reason);
+  if (signal.aborted) abortFromParent();
+  else signal.addEventListener("abort", abortFromParent, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("Salonla bağlantı zaman aşımına uğradı.")), 12_000);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      cache: "no-store",
+      ...(body === undefined ? {} : {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.room) {
+      throw new Error(typeof data?.error === "string" ? data.error : "Salonla iletişim kurulamadı.");
+    }
+    return data.room;
+  } catch (error) {
+    if (!signal.aborted && controller.signal.aborted) {
+      throw new Error("Salonla bağlantı zaman aşımına uğradı.");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abortFromParent);
   }
-  return data.room;
 }
 
 function PlayRoom({ code }: { code: string }) {
@@ -132,8 +156,8 @@ function PlayRoom({ code }: { code: string }) {
     setReadError("");
     if (fromPost) mutationVersion.current++;
     if (current && (snapshot.currentRound < current.currentRound
-      || (fromPost && snapshot.currentRound === current.currentRound && snapshot.lastActivityAt < current.lastActivityAt
-        && (!snapshot.activeMatch || current.activeMatch)))) return;
+      || (snapshot.currentRound === current.currentRound && snapshot.lastActivityAt < current.lastActivityAt
+        && (!fromPost || !snapshot.activeMatch || current.activeMatch)))) return;
     if (!fromPost && current && fingerprint(current) === fingerprint(snapshot)) return;
 
     if (lastSeenRound.current !== undefined && snapshot.currentRound > lastSeenRound.current) {
@@ -152,8 +176,8 @@ function PlayRoom({ code }: { code: string }) {
       votes.current = [];
       setRestoredVote(undefined);
     }
-    const remaining = queue.current.filter(({ roundNumber }) =>
-      roundNumber > snapshot.currentRound || (roundNumber === snapshot.currentRound && !snapshot.activeMatch),
+    const remaining = queue.current.filter(({ roundNumber, undo }) =>
+      roundNumber > snapshot.currentRound || (roundNumber === snapshot.currentRound && (!snapshot.activeMatch || Boolean(undo))),
     );
     if (remaining.length !== queue.current.length) replaceQueue(remaining);
   }, [replaceQueue]);
@@ -216,6 +240,7 @@ function PlayRoom({ code }: { code: string }) {
   }, [refresh]);
 
   useEffect(() => {
+    if (connected) void refresh();
     const timer = window.setInterval(() => { void refresh(); }, connected ? 6000 : 1000);
     return () => window.clearInterval(timer);
   }, [connected, refresh]);
@@ -411,41 +436,53 @@ function PlayRoom({ code }: { code: string }) {
   const lastVote = room && getLastVote(room, effective, votes.current);
   const wasRevealed = !!match && revealedMatchId === match.id;
   const showReveal = !!match && !wasRevealed && !revealWasStored(`bizcebu:reveal:${match.id}`);
-  const [firstInitial = "B", secondInitial = "B"] = room?.members.slice(0, 2).map(({ displayName }) =>
-    Array.from(displayName.trim())[0]?.toLocaleUpperCase("tr-TR") || "B",
-  ) ?? [];
-  const memberInitials: [string, string] = [firstInitial, secondInitial];
-  const memberAvatars: [AvatarId | null, AvatarId | null] = [room?.members[0]?.avatarId ?? null, room?.members[1]?.avatarId ?? null];
-  const roomName = room?.pairLabel || (room && room.members.length > 1
-    ? room.members.map((member) => member.displayName).join(" & ")
-    : "Bizce Bu");
-  const waitingForPartner = Boolean(room && partners.some((member) => member.swipedCount < room.deck.length));
-  const liveLabel = !room
-    ? "Gece Seansı"
-    : room.selfRole === "visitor"
-      ? "Davetli girişi"
-      : !partner ? "Partnerin bekleniyor"
-        : partner.swipedCount < room.deck.length ? `${partner.displayName} de seçiyor` : `${partner.displayName} kartlarını bitirdi`;
+  const maxMembers = room?.maxMembers ?? 2;
+  const members = room?.members ?? [];
+  const count = members.length;
+  const revealMembers: MatchRevealMember[] = members.map(({ avatarId, displayName }) => ({
+    avatarId,
+    initial: Array.from(displayName.trim())[0]?.toLocaleUpperCase("tr-TR") || "B",
+  }));
+  const memberInitials: [string, string] = [revealMembers[0]?.initial ?? "B", revealMembers[1]?.initial ?? "B"];
+  const roomName = count < 2 ? "Bizce Bu" : count === 2
+    ? room?.pairLabel || `${members[0].displayName} & ${members[1].displayName}`
+    : `${members[0].displayName}, ${members[1].displayName} +${count - 2}`;
+  const partnersSwiping = partners.some(member => room && member.swipedCount < room.deck.length);
+  const waitingForPartner = count < maxMembers || partnersSwiping;
+  let liveLabel = "Gece Seansı";
+  if (room?.selfRole === "visitor") liveLabel = "Davetli girişi";
+  else if (room && count < maxMembers) liveLabel = maxMembers === 2 ? "Partnerin bekleniyor" : `${count} / ${maxMembers} kişi katıldı`;
+  else if (room && maxMembers > 2) liveLabel = partnersSwiping ? `${maxMembers} kişi birlikte seçiyor` : "Diğerleri kartlarını bitirdi";
+  else if (partner) liveLabel = partnersSwiping ? `${partner.displayName} de seçiyor` : `${partner.displayName} kartlarını bitirdi`;
+
+  const stackLimit = match ? 3 : 4;
+  const avatarStack = (
+    <div aria-hidden="true" className="flex shrink-0 items-center -space-x-2">
+      {members.slice(0, stackLimit).map((member, index) => (
+        <AvatarBadge key={member.guestId} avatarId={member.avatarId} fallbackInitial={revealMembers[index].initial}
+          tone={index ? "secondary" : "primary"} size={match ? "sm" : "xs"} />
+      ))}
+      {count > stackLimit && (
+        <span className="relative rounded-full border border-[#b4a09c] bg-[#492431] px-1 text-[10px] font-semibold tabular-nums">+{count - stackLimit}</span>
+      )}
+    </div>
+  );
 
   return (
     <div className="min-h-svh overscroll-none bg-[#1c0c12] text-[var(--ink,#faeee9)] [font-family:var(--body,var(--font-jakarta)),sans-serif]">
       <div className="relative mx-auto w-full max-w-[460px] md:py-6">
         <main className={`${room && room.selfRole !== "visitor" && !match ? "max-sm:h-svh" : ""} relative isolate flex min-h-svh w-full flex-col overflow-x-clip bg-[var(--bg,#321621)] bg-[image:var(--surface)] px-5 pt-[env(safe-area-inset-top)] pb-[max(16px,env(safe-area-inset-bottom))] sm:px-8 md:min-h-[calc(100svh-48px)] md:border md:border-[#b4a09c55]`}>
-          <header className="grid min-h-[clamp(56px,8svh,76px)] grid-cols-[40px_minmax(0,1fr)_40px] items-center gap-2.5 border-b border-[var(--line,#b4a09c55)]">
+          <header className="grid min-h-[clamp(56px,8svh,76px)] grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-2.5 border-b border-[var(--line,#b4a09c55)]">
             <Link href={lobbyPath} className={iconButton} aria-label="Salona dön">
               <ArrowLeft size={20} strokeWidth={1.5} aria-hidden="true" />
             </Link>
             <div className="min-w-0 text-center">
               <div className="flex min-w-0 items-center justify-center gap-1.5">
-                {room && room.selfRole !== "visitor" && (
-                  <div aria-hidden="true" className="flex shrink-0">
-                    {room.members.slice(0, 2).map((member, index) => (
-                      <AvatarBadge key={member.guestId} avatarId={member.avatarId} fallbackInitial={memberInitials[index]}
-                        tone={index ? "secondary" : "primary"} size="xs" className={index ? "-ml-1" : undefined} />
-                    ))}
-                  </div>
-                )}
-                <p className="truncate text-sm font-semibold" title={roomName}>{roomName}</p>
+                {!match && room && room.selfRole !== "visitor" && avatarStack}
+                <p className="flex min-w-0 items-baseline gap-1 text-sm font-semibold" title={roomName}>
+                  <span className="truncate">{count > 2 ? `${members[0].displayName}, ${members[1].displayName}` : roomName}</span>
+                  {count > 2 && <span className="shrink-0">+{count - 2}</span>}
+                </p>
               </div>
               <p className="mt-1 flex items-center justify-center gap-1.5 text-xs text-[var(--muted,#cfb9b8)]" role="status">
                 {room && !match && room.selfRole !== "visitor" && (
@@ -455,12 +492,7 @@ function PlayRoom({ code }: { code: string }) {
               </p>
             </div>
             {match && room.members.length >= 2 ? (
-              <div className="-ml-2 flex justify-end" aria-hidden="true">
-                {room.members.slice(0, 2).map((member, index) => (
-                  <AvatarBadge key={member.guestId} avatarId={member.avatarId} fallbackInitial={memberInitials[index]}
-                    tone={index ? "secondary" : "primary"} size="sm" className={index ? "-ml-1" : undefined} />
-                ))}
-              </div>
+              avatarStack
             ) : (
               <button type="button" className={iconButton} aria-label="Davet linkini kopyala" onClick={() => void copyInvite()}>
                 <Link2 size={20} strokeWidth={1.5} aria-hidden="true" />
@@ -491,7 +523,7 @@ function PlayRoom({ code }: { code: string }) {
             </section>
           ) : match ? (
             showReveal ? (
-              <MatchReveal key={match.id} match={match} memberInitials={memberInitials} memberAvatars={memberAvatars} onComplete={markRevealed} />
+              <MatchReveal key={match.id} match={match} memberInitials={memberInitials} members={revealMembers} onComplete={markRevealed} />
             ) : (
               <MatchView
                 key={`view:${match.id}`}

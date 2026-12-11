@@ -6,14 +6,16 @@ import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { catalog } from "./catalog-data";
 import { DEFAULT_DECK_SIZE } from "../types/bizcebu";
-import type { AvatarId, DeckSize, CatalogItem, GuestProfile, MatchRecord, MediaFormat, MoodId, ProviderId, RoomSnapshot, SwipeDecision } from "../types/bizcebu";
+import type { AnyAvatarId, DeckSize, CatalogItem, GuestProfile, MatchRecord, MediaFormat, MoodId, ProviderId, RoomSnapshot, SwipeDecision } from "../types/bizcebu";
 
 const providers = z.array(z.enum(["netflix", "prime", "disney", "max", "mubi", "gain", "tod", "tabii"])).min(1).max(8)
   .transform(ids => [...new Set(ids)]);
 const format = z.enum(["both", "movie", "tv"]);
-const mood = z.enum(["hafif", "aksiyon", "bilimkurgu", "gerilim", "polisiye", "romantik", "dram", "korku", "animasyon", "ailece"]).nullable();
-const nickname = z.string().trim().max(32);
-const avatarEnum = z.enum(["hilal", "yildiz", "kedi", "tilki", "plak", "fincan", "gozluk", "cicek"]).nullable().optional();
+const mood = z.enum(["imdb_top", "hafif", "aksiyon", "bilimkurgu", "gerilim", "polisiye", "romantik", "dram", "korku", "animasyon", "ailece"]).nullable();
+const nickname = z.string().trim().max(32).refine(s => !/[\u0000-\u001F\u007F]/.test(s), "Geçersiz karakter içeriyor.");
+const avatarIds = ["kedi", "kopek", "tilki", "panda", "baykus", "robot", "uzayli", "hayalet", "aslan", "ejderha", "ayi", "koala", "tavsan", "ahtapot", "kopekbaligi", "tekboynuz", "dinozor", "kurukafa", "hilal", "yildiz", "plak", "fincan", "gozluk", "cicek"] as const;
+const identityPattern = new RegExp(`^@(${avatarIds.join("|")})\\|(.*)$`, "s");
+const avatarEnum = z.enum(avatarIds).nullable().optional();
 const deckSizeSchema = z.union([z.literal(32), z.literal(64), z.literal(128), z.literal(256)]).optional();
 const preferences = z.object({ deckSize: deckSizeSchema, mediaFormat: format, selectedProviders: providers, selectedMood: mood.optional(), preferShortRuntime: z.boolean() });
 const singleSwipe = z.object({
@@ -25,20 +27,20 @@ const singleSwipe = z.object({
 export const schemas = {
   profile: z.object({}), read: z.object({}),
   patch: z.object({ deckSize: deckSizeSchema, avatarId: avatarEnum, nickname: nickname.optional(), selectedProviders: providers.optional(), preferredFormat: format.optional(), preferShortRuntime: z.boolean().optional() }).strict(),
-  create: preferences.extend({ avatarId: avatarEnum, nickname: nickname.optional(), pairSpaceId: z.string().uuid().nullable().optional() }).strict(),
+  create: preferences.extend({ maxMembers: z.number().int().min(2).max(6).optional(), avatarId: avatarEnum, nickname: nickname.optional(), pairSpaceId: z.string().uuid().nullable().optional() }).strict(),
   join: z.object({ avatarId: avatarEnum, nickname: nickname.optional(), selectedProviders: providers.optional() }).strict(),
-  round: preferences.partial().strict(),
+  round: preferences.partial().extend({ expectedRound: z.number().int().min(1).max(32767).optional() }).strict(),
   swipe: z.union([singleSwipe, z.object({ ops: z.array(singleSwipe).min(1).max(30) }).strict()]),
   shortlist: z.object({ matchId: z.string().uuid(), shortlisted: z.boolean().optional(), watchedTogether: z.boolean().optional() }).strict()
 };
 export type Action = keyof typeof schemas;
-type Body = Partial<z.infer<typeof schemas.create> & z.infer<typeof schemas.patch> & z.infer<typeof schemas.shortlist>>;
+type Body = Partial<z.infer<typeof schemas.create> & z.infer<typeof schemas.patch> & z.infer<typeof schemas.round> & z.infer<typeof schemas.shortlist>>;
 type Swipe = z.infer<typeof singleSwipe>;
 type Profile = { guest_id: string; nickname: string | null; selected_providers: string[]; preferred_format: MediaFormat; prefer_short_runtime: boolean };
 type Space = { id: string; cohort_key: string; member_guest_ids: string[]; display_label: string; last_room_code: string | null; total_sessions: number; last_active_at: string };
 type Room = {
   id: string; code: string; host_guest_id: string; pair_space_id: string | null; invited_space_id: string | null; media_format: MediaFormat;
-  selected_providers: string[]; selected_mood: MoodId | null; prefer_short_runtime: boolean; current_round: number; match_threshold: number;
+  selected_providers: string[]; selected_mood: MoodId | null; prefer_short_runtime: boolean; current_round: number; max_members?: number; match_threshold: number;
   last_activity_at: string; expires_at: string; ordered_deck_ids: number[]
 };
 type Member = { room_id: string; guest_id: string; display_name: string; role: "host" | "guest"; joined_at: string };
@@ -50,15 +52,18 @@ type Match = {
 };
 type State = { profiles: Profile[]; spaces: Space[]; rooms: Room[]; members: Member[]; swipes: Vote[]; history: History[]; matches: Match[] };
 const day = 86_400_000;
+const pairLabelSep = "\u001F";
 function parseIdentity(raw?: string | null) {
-  const match = /^@(hilal|yildiz|kedi|tilki|plak|fincan|gozluk|cicek)\|(.*)$/s.exec(raw ?? "");
-  return { avatarId: match ? match[1] as AvatarId : null, displayName: match ? match[2] : raw ?? "" };
+  const value = raw ?? "";
+  if (value.startsWith("@|")) return { avatarId: null, displayName: value.slice(2) };
+  const match = identityPattern.exec(value);
+  return { avatarId: match ? match[1] as AnyAvatarId : null, displayName: match ? match[2] : value };
 }
 
 function parsePairLabel(label: string) {
-  const parts = label.split(" & ").map(parseIdentity);
+  const parts = (label.includes(pairLabelSep) ? label.split(pairLabelSep) : label.split(" & ")).map(parseIdentity);
   return {
-    displayLabel: parts.map((part, i) => part.displayName || (i === 0 ? "Kurucu" : "Konuk")).join(" & "),
+    displayLabel: parts.map((part, i) => part.displayName || (i === 0 ? "Kurucu" : "Konuk")).join(parts.length > 2 ? ", " : " & "),
     memberAvatars: parts.map(part => part.avatarId)
   };
 }
@@ -84,7 +89,8 @@ function wireSettings(body: Body, previous: string[], previousNickname?: string 
     const prev = parseIdentity(previousNickname);
     const nextAvatar = avatarId === undefined ? prev.avatarId : avatarId;
     const nextName = nickname === undefined ? prev.displayName : nickname;
-    wiredNickname = nextAvatar ? `@${nextAvatar}|${nextName.slice(0, 22)}` : nextName;
+    const prefix = nextAvatar ? `@${nextAvatar}|` : (identityPattern.test(nextName) || nextName.startsWith("@|") ? "@|" : "");
+    wiredNickname = prefix + nextName.slice(0, Math.max(0, 32 - prefix.length)).replace(/[\uD800-\uDBFF]$/, "");
   }
   return {
     ...rest,
@@ -98,7 +104,7 @@ const newCode = () => Array.from({ length: 6 }, () => alphabet[randomInt(alphabe
 const messages: Record<string, [number, string]> = {
   room_missing: [404, "Salon bulunamadı veya süresi doldu."], match_missing: [404, "Ortak seçim bulunamadı."],
   members_only: [403, "Bu işlem salon üyelerine açık."],
-  room_full: [409, "Salon dolu."], old_round: [409, "Yeni bir tur başladı."],
+  room_full: [409, "Salon dolu."], invalid_group_size: [409, "Kişi sayısı bu grubun üye sayısını aşamaz."], old_round: [409, "Yeni bir tur başladı."],
   unavailable_card: [409, "Bu kart destede bulunmuyor."], vote_conflict: [409, "Önce mevcut oyu geri alın."]
 };
 export class StoreError extends Error {
@@ -131,7 +137,16 @@ async function localTransaction<T>(fn: (s: DevState) => T): Promise<T> {
     return result;
   } finally { db.close(); }
 }
-export async function localCookieKey() { return localTransaction(s => s.cookieKey); }
+const cookieKeyCache = new Map<string, string>();
+export async function localCookieKey() {
+  const file = resolve(process.env.BIZCEBU_DEV_STORE_PATH || ".bizcebu-dev-store.json");
+  const cached = cookieKeyCache.get(file);
+  if (cached) return cached;
+  const key = await localTransaction(s => s.cookieKey);
+  if (cookieKeyCache.size >= 64) cookieKeyCache.clear();
+  cookieKeyCache.set(file, key);
+  return key;
+}
 
 function orderDeck(s: State, r: Room, ids: number[], itemsById: ReadonlyMap<number, CatalogItem>) {
   const firstMatchedRound = new Map<number, number>();
@@ -261,42 +276,68 @@ function localCommand(s: State, g: string, a: Action, code: string, settings: Bo
   let matchedId: string | null = null;
   if (a === "create") {
     while (s.rooms.some(r => r.code === code)) code = newCode();
-    if (b.pairSpaceId && !s.spaces.some(p => p.id === b.pairSpaceId && p.member_guest_ids.includes(g))) fail("members_only");
+    let maxMembers = b.maxMembers ?? 2;
+    if (b.pairSpaceId) {
+      const invited = s.spaces.find(p => p.id === b.pairSpaceId && p.member_guest_ids.includes(g)) ?? fail("members_only");
+      const cohortSize = Math.min(6, Math.max(2, invited.member_guest_ids.length));
+      if (b.maxMembers !== undefined && b.maxMembers > cohortSize) fail("invalid_group_size");
+      maxMembers = cohortSize;
+    }
     r = {
       id: randomUUID(), code, host_guest_id: g, pair_space_id: null, invited_space_id: b.pairSpaceId ?? null, media_format: b.mediaFormat!,
       selected_providers: b.selectedProviders!, selected_mood: b.selectedMood ?? null, prefer_short_runtime: b.preferShortRuntime!,
-      current_round: 1, match_threshold: 2, last_activity_at: now, expires_at: expiry, ordered_deck_ids: []
+      current_round: 1, max_members: maxMembers, match_threshold: maxMembers, last_activity_at: now, expires_at: expiry, ordered_deck_ids: []
     };
     s.rooms.push(r);
-    s.members.push({ room_id: r.id, guest_id: g, display_name: profile.nickname ?? "Kurucu", role: "host", joined_at: now });
+    s.members.push({ room_id: r.id, guest_id: g, display_name: profile.nickname || "Kurucu", role: "host", joined_at: now });
     r.ordered_deck_ids = deckIds(r);
   }
   const room = r ?? fail("room_missing");
   const members = s.members.filter(m => m.room_id === room.id);
   const self = members.find(m => m.guest_id === g);
   if (a === "join" && !self) {
-    if (members.length >= 2) fail("room_full");
+    const maxMembers = room.max_members ?? 2;
+    if (members.length >= maxMembers) fail("room_full");
     if (room.invited_space_id && !s.spaces.some(p => p.id === room.invited_space_id && p.member_guest_ids.includes(g))) fail("members_only");
-    const ids = [room.host_guest_id, g].sort(), key = ids.join(":");
-    const name = profile.nickname ?? "Konuk";
-    const label = members[0].display_name + " & " + name;
-    let pair = s.spaces.find(p => p.cohort_key === key);
-    if (!pair) {
-      pair = { id: randomUUID(), cohort_key: key, member_guest_ids: ids, display_label: label, last_room_code: code, total_sessions: 0, last_active_at: now };
-      s.spaces.push(pair);
+    const name = profile.nickname || "Konuk";
+    const joined: Member = { room_id: room.id, guest_id: g, role: "guest", display_name: name, joined_at: now };
+    s.members.push(joined);
+    const allMembers = [...members, joined];
+    if (allMembers.length === maxMembers) {
+      const ids = allMembers.map(member => member.guest_id).sort();
+      const key = ids.length > 2 ? "g:" + createHash("md5").update(ids.join(":")).digest("hex") : ids.join(":");
+      const label = allMembers.map(member => member.display_name).join(pairLabelSep);
+      let pair = s.spaces.find(p => p.cohort_key === key);
+      if (!pair) {
+        pair = { id: randomUUID(), cohort_key: key, member_guest_ids: ids, display_label: label, last_room_code: code, total_sessions: 0, last_active_at: now };
+        s.spaces.push(pair);
+      }
+      pair.total_sessions++;
+      pair.display_label = label;
+      room.pair_space_id = pair.id;
     }
-    pair.total_sessions++;
-    pair.display_label = label;
-    room.pair_space_id = pair.id;
-    s.members.push({ room_id: room.id, guest_id: g, role: "guest", display_name: name, joined_at: now });
   } else if (!self && a !== "read") fail("members_only");
   if (a === "round") {
-    room.current_round++;
-    room.selected_providers = b.selectedProviders ?? room.selected_providers;
-    room.selected_mood = b.selectedMood === undefined ? room.selected_mood : b.selectedMood;
-    room.media_format = b.mediaFormat ?? room.media_format;
-    room.prefer_short_runtime = b.preferShortRuntime ?? room.prefer_short_runtime;
-    room.ordered_deck_ids = deckIds(room);
+    const sameSettings =
+      (b.selectedProviders === undefined || (b.selectedProviders.length === room.selected_providers.length && b.selectedProviders.every((p, i) => p === room.selected_providers[i]))) &&
+      (b.selectedMood === undefined || b.selectedMood === room.selected_mood) &&
+      (b.mediaFormat === undefined || b.mediaFormat === room.media_format) &&
+      (b.preferShortRuntime === undefined || b.preferShortRuntime === room.prefer_short_runtime);
+    const recentEmptyRound = b.expectedRound === undefined &&
+      room.current_round > 1 &&
+      sameSettings &&
+      !s.swipes.some(v => v.room_id === room.id && v.round_number === room.current_round) &&
+      Date.now() - Date.parse(room.last_activity_at) < 3000;
+    if (b.expectedRound !== undefined && b.expectedRound > room.current_round) fail("old_round");
+    if ((b.expectedRound === undefined || b.expectedRound === room.current_round) && !recentEmptyRound) {
+      if (room.current_round >= 32767) fail("old_round");
+      room.current_round++;
+      room.selected_providers = b.selectedProviders ?? room.selected_providers;
+      room.selected_mood = b.selectedMood === undefined ? room.selected_mood : b.selectedMood;
+      room.media_format = b.mediaFormat ?? room.media_format;
+      room.prefer_short_runtime = b.preferShortRuntime ?? room.prefer_short_runtime;
+      room.ordered_deck_ids = deckIds(room);
+    }
   }
   if (a === "swipe") {
     const matchedIds = new Set<string>();
@@ -341,7 +382,8 @@ function projectResponse(s: State, p: Profile, r: Room, items: CatalogItem[], st
   const votes = self ? s.swipes.filter(v => v.room_id === r.id && v.round_number === r.current_round) : [];
   const mine = votes.filter(v => v.guest_id === p.guest_id);
   const byId = new Map(items.map(c => [c.id, c]));
-  const matches: MatchRecord[] = self ? s.matches.filter(m => m.room_id === r.id || (pair && m.pair_space_id === pair.id))
+  const matches: MatchRecord[] = self ? s.matches
+    .filter(m => (m.room_id === r.id || (pair && m.pair_space_id === pair.id)) && byId.has(m.media_id))
     .map(m => ({
       id: m.id, roomId: m.room_id, pairSpaceId: m.pair_space_id, roundNumber: m.round_number, media: byId.get(m.media_id)!,
       matchedAt: m.matched_at, voterCount: m.voter_count, totalMembers: m.total_members, isShortlisted: m.is_shortlisted, isWatchedTogether: m.is_watched_together
@@ -355,20 +397,21 @@ function projectResponse(s: State, p: Profile, r: Room, items: CatalogItem[], st
   const baseSet = new Set(baseSlice);
   const extraSwiped = [...swipedSet].filter(id => !watched.has(id) && !baseSet.has(id) && byId.has(id));
   const roundIds = [...baseSlice.slice(0, Math.max(0, deckSize - extraSwiped.length)), ...extraSwiped.slice(0, deckSize)];
+  const activeMatch = matches.find(m => m.roomId === r.id && m.roundNumber === r.current_round) ?? null;
   const room: RoomSnapshot = {
     id: self ? r.id : r.code, code: r.code, pairSpaceId: pair?.id ?? null, pairLabel: pair ? parsePairLabel(pair.display_label).displayLabel : null,
     pairHistoryLinkedCount: matches.filter(m => m.roomId !== r.id).length, mediaFormat: r.media_format, selectedProviders, deckSize,
-    selectedMood: r.selected_mood, preferShortRuntime: r.prefer_short_runtime, matchThreshold: r.match_threshold, currentRound: r.current_round,
+    selectedMood: r.selected_mood, preferShortRuntime: r.prefer_short_runtime, maxMembers: r.max_members ?? r.match_threshold ?? 2, matchThreshold: r.match_threshold, currentRound: r.current_round,
     isStaleForNewRound: Date.now() - Date.parse(r.last_activity_at) > 6 * 3600000, selfRole: self?.role ?? "visitor", selfGuestId: p.guest_id,
-    selfNickname: identity.displayName || null, selfAvatarId: identity.avatarId, members: members.map(m => ({
-      guestId: self ? m.guest_id : m.role, role: m.role, joinedAt: m.joined_at, avatarId: parseIdentity(m.display_name).avatarId,
+    selfNickname: identity.displayName || null, selfAvatarId: identity.avatarId, members: members.map((m, i) => ({
+      guestId: self ? m.guest_id : `${m.role}-${i}`, role: m.role, joinedAt: m.joined_at, avatarId: parseIdentity(m.display_name).avatarId,
       displayName: parseIdentity(m.display_name).displayName || (m.role === "host" ? "Kurucu" : "Konuk"),
       isSelf: m === self, swipedCount: votes.filter(v => v.guest_id === m.guest_id).length
     })),
     deck: Array.from(roundIds).flatMap(id => byId.get(id) ?? []),
     mySwipedIds: [...swipedSet], myLikedIds: mine.filter(v => v.decision === "like").map(v => v.media_id), watchedMediaIds: [...watched],
-    activeMatch: matches.find(m => m.roomId === r.id && m.roundNumber === r.current_round) ?? null,
-    shortlist: matches.filter(m => m.isShortlisted), previousMatches: matches.filter(m => m.roomId !== r.id || m.roundNumber !== r.current_round),
+    activeMatch,
+    shortlist: matches.filter(m => m.isShortlisted), previousMatches: matches.filter(m => m.id !== activeMatch?.id),
     lastActivityAt: r.last_activity_at, storageMode
   };
   return a === "swipe" ? { room, matched: matches.find(m => m.id === matchedId) ?? null } : { room };
@@ -407,17 +450,35 @@ async function submitBatch(ops: Swipe[], request: (op: Swipe) => Promise<RpcStat
   const priority = (op: Swipe) => Number(op.decision !== "like" || op.undo === true);
   const ordered = [...ops].sort((a, b) => priority(a) - priority(b));
   // Each RPC commits separately. Wait for every write to settle before a client can refresh after an error.
-  const results = await Promise.allSettled(ordered.map(request));
+  const results = await Promise.allSettled(ordered.map(op => request(op)));
   const states = results.map(result => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
   });
   const addOnly = ops.every(op => !op.undo);
-  return states.reduce((best, next) => {
-    if (Boolean(best.matchId) !== Boolean(next.matchId)) return next.matchId ? next : best;
+  const latest = states.reduce((best, next) => {
     if (addOnly && next.swipes.length !== best.swipes.length) return next.swipes.length > best.swipes.length ? next : best;
+    if (addOnly && next.history.length !== best.history.length) return next.history.length > best.history.length ? next : best;
     return next.rooms[0].last_activity_at >= best.rooms[0].last_activity_at ? next : best;
   });
+  const matchId = states.findLast(s => s.matchId && latest.matches.some(m => m.id === s.matchId))?.matchId ?? null;
+  return { ...latest, matchId };
+}
+
+const guestWriteLocks = new Map<string, Promise<unknown>>();
+async function withGuestWriteLock<T>(guest: string, fn: () => Promise<T>): Promise<T> {
+  const prev = guestWriteLocks.get(guest) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>(r => { release = r; });
+  const chained = prev.then(() => next);
+  guestWriteLocks.set(guest, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (guestWriteLocks.get(guest) === chained) guestWriteLocks.delete(guest);
+  }
 }
 
 export async function dispatch(
@@ -446,16 +507,21 @@ export async function dispatch(
     }
   }
 
-  let previous: string[] = [];
-  let previousNickname: string | null | undefined;
   const needsProviders = Boolean((settings.selectedProviders || settings.deckSize) && (!settings.selectedProviders || !settings.deckSize));
   const needsIdentity = (settings.avatarId !== undefined) !== (settings.nickname !== undefined);
-  if (needsProviders || needsIdentity) {
-    const existing = await requestState({}, action === "round" ? "read" : "profile");
-    previous = action === "round" ? existing.rooms[0].selected_providers : existing.profiles[0].selected_providers;
-    previousNickname = existing.profiles[0]?.nickname;
-  }
-  const state = ops.length > 1 ? await submitBatch(ops, requestState) : await requestState(ops[0] ?? wireSettings(settings, previous, previousNickname));
+  const execute = async () => {
+    let previous: string[] = [];
+    let previousNickname: string | null | undefined;
+    if (needsProviders || needsIdentity) {
+      const existing = await requestState({}, action === "round" ? "read" : "profile");
+      previous = action === "round" ? existing.rooms[0].selected_providers : existing.profiles[0].selected_providers;
+      previousNickname = existing.profiles[0]?.nickname;
+    }
+    return ops.length > 1
+      ? submitBatch(ops, op => requestState(op))
+      : requestState(ops[0] ?? wireSettings(settings, previous, previousNickname));
+  };
+  const state = (needsProviders || needsIdentity || action === "patch") ? await withGuestWriteLock(guest, execute) : await execute();
   if (action === "profile" || action === "patch") return { profile: projectProfile(state, state.profiles[0]) };
   const r = state.rooms[0];
   const response = projectResponse(state, state.profiles[0], r, state.catalogRows.map(fromRow), "supabase", action, state.matchId);

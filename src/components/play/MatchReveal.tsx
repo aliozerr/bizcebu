@@ -3,12 +3,18 @@
 import { motion, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useRef } from "react";
 import { AvatarBadge } from "@/components/gece-seansi/AvatarBadge";
-import type { AvatarId, MatchRecord } from "@/types/bizcebu";
+import type { AnyAvatarId, MatchRecord } from "@/types/bizcebu";
 import { EditorialPoster } from "./EditorialPoster";
+
+export interface MatchRevealMember {
+  avatarId?: AnyAvatarId | null;
+  initial: string;
+}
 
 export interface MatchRevealProps {
   match: MatchRecord;
-  memberAvatars?: [AvatarId | null, AvatarId | null];
+  members?: MatchRevealMember[];
+  memberAvatars?: [AnyAvatarId | null, AnyAvatarId | null];
   memberInitials: [string, string];
   onComplete: () => void;
 }
@@ -19,32 +25,40 @@ const settle = 0.28;
 const meetEase = [0.42, 0, 0.2, 1] as const;
 const bloomEase = [0.16, 1, 0.3, 1] as const;
 const orbColors = [
-  { face: "bg-[#f5dfd6] text-[#3a1c28]", halo: "#f5dfd694" },
-  { face: "bg-[#d99aa8] text-[#faeee9]", halo: "#d99aa898" },
+  { face: "bg-[#f5dfd6] text-[#3a1c28]", halo: "rgba(245,223,214,.42)" },
+  { face: "bg-[#d99aa8] text-[#faeee9]", halo: "rgba(217,154,168,.42)" },
+  { face: "bg-[#e2b681]", halo: "rgba(226,182,129,.38)" },
+  { face: "bg-[#b4d2ca]", halo: "rgba(180,210,202,.36)" },
+  { face: "bg-[#abafd4]", halo: "rgba(171,175,212,.38)" },
+  { face: "bg-[#e5a39c]", halo: "rgba(229,163,156,.38)" },
 ] as const;
 
-function Monogram({ avatarId, initials, index }: { avatarId?: AvatarId | null; initials: string; index: 0 | 1 }) {
-  const side = index === 0 ? -1 : 1;
+function Monogram({ avatarId, initial, index, count }: MatchRevealMember & { index: number; count: number }) {
+  const angle = (2 * Math.PI * index) / count - Math.PI / 2;
+  const x0 = count === 2 ? (index === 0 ? -108 : 108) : Math.cos(angle) * 104;
+  const y0 = count === 2 ? -54 : Math.sin(angle) * 104;
+  const size = count <= 2 ? "lg" : count <= 4 ? "md" : "sm";
+  const haloSize = count <= 2 ? "size-[82px]" : count <= 4 ? "size-[68px]" : "size-[58px]";
   const { face, halo } = orbColors[index];
 
   return (
     <motion.div
-      initial={{ x: side * 108, y: -54, scale: 0.84, opacity: 1 }}
-      animate={{ x: [side * 108, side * 54, 0], y: [-54, -67, 0], scale: [0.84, 1.06, 1.5], opacity: 0 }}
+      initial={{ x: x0, y: y0, scale: 0.84, opacity: 1 }}
+      animate={{ x: [x0, x0 * 0.5, 0], y: [y0, count === 2 ? -67 : y0 * 0.5 - 10, 0], scale: [0.84, 1.06, 1.5], opacity: 0 }}
       transition={{
         x: { duration: convergence, ease: meetEase },
         y: { duration: convergence, ease: meetEase },
         scale: { duration: convergence + 0.2, times: [0, convergence / (convergence + 0.2), 1], ease: [meetEase, bloomEase] },
         opacity: { delay: convergence, duration: 0.2, ease: "easeOut" },
       }}
-      className="relative grid size-[82px] place-items-center [grid-area:1/1]"
+      className={`relative grid ${haloSize} place-items-center [grid-area:1/1]`}
     >
       <span
         className="absolute -inset-11 mix-blend-screen"
         style={{ background: `radial-gradient(circle, ${halo} 0%, transparent 71%)` }}
       />
       <span className={`${face} relative grid size-full place-items-center rounded-full border border-[#faeee999] font-serif text-[32px] leading-none`}>
-        <AvatarBadge avatarId={avatarId} fallbackInitial={initials} tone={index ? "secondary" : "primary"} size="lg" />
+        <AvatarBadge avatarId={avatarId} fallbackInitial={initial} tone={index ? "secondary" : "primary"} size={size} />
       </span>
     </motion.div>
   );
@@ -73,7 +87,11 @@ function ShockwaveRing({ className, from, to, peak, delay, duration }: {
   );
 }
 
-export function MatchReveal({ match, memberInitials, memberAvatars, onComplete }: MatchRevealProps) {
+export function MatchReveal({ match, memberInitials, memberAvatars, members, onComplete }: MatchRevealProps) {
+  const orbs = (members && members.length > 0 ? members : [
+    { avatarId: memberAvatars?.[0], initial: memberInitials[0] },
+    { avatarId: memberAvatars?.[1], initial: memberInitials[1] },
+  ]).slice(0, 6);
   const reduceMotion = useReducedMotion();
   const completed = useRef(false);
   const skip = useRef<HTMLButtonElement>(null);
@@ -124,8 +142,9 @@ export function MatchReveal({ match, memberInitials, memberAvatars, onComplete }
           />
           <ShockwaveRing className="border-[1.5px] border-[#f7e1d7]" from={0.25} to={3.4} peak={0.85} delay={convergence} duration={0.56} />
           <ShockwaveRing className="border border-[#e2bfc4]" from={0.2} to={3.9} peak={0.55} delay={convergence + 0.09} duration={0.62} />
-          <Monogram avatarId={memberAvatars?.[0]} initials={memberInitials[0]} index={0} />
-          <Monogram avatarId={memberAvatars?.[1]} initials={memberInitials[1]} index={1} />
+          {orbs.map((member, index) => (
+            <Monogram key={index} {...member} index={index} count={orbs.length} />
+          ))}
         </div>
       )}
 

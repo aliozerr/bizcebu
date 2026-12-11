@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { CatalogItem, PosterTheme } from "@/types/bizcebu";
 
 function Motif({ motif, accent, ink, bg }: PosterTheme) {
@@ -154,30 +154,58 @@ export function EditorialPoster({
   framed?: boolean;
 }) {
   const [failedUrl, setFailedUrl] = useState<string>();
+  const [loadedUrl, setLoadedUrl] = useState<string>();
+  const imgRef = useRef<HTMLImageElement>(null);
   const url = item.posterUrl;
+  const isLoaded = Boolean(url) && loadedUrl === url;
+
+  useEffect(() => {
+    if (url && imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
+      setLoadedUrl(url);
+    }
+  }, [url]);
+
   const poster = !url || failedUrl === url ? (
     <PosterArtwork item={item} fit={fit} framed={framed} />
   ) : (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
-      src={url}
-      alt=""
-      fetchPriority={priority}
-      loading={priority === "auto" ? undefined : "eager"}
-      draggable={false}
-      decoding="async"
-      className={fit === "contain"
-        ? `block max-h-full max-w-full h-auto w-auto object-contain rounded-[2px] ${framed ? "border border-[#a87f8c55] shadow-[0_10px_28px_rgba(16,5,10,0.62)]" : ""}`
-        : "block size-full object-cover"}
-      onError={() => setFailedUrl(url)}
-    />
+    <>
+      {!isLoaded && (
+        <div
+          aria-hidden="true"
+          className={fit === "contain"
+            ? "pointer-events-none absolute inset-0 flex items-center justify-center p-2.5 sm:p-3"
+            : "pointer-events-none absolute inset-0"}
+        >
+          <PosterArtwork item={item} fit={fit} framed={framed} />
+        </div>
+      )}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        ref={imgRef}
+        src={url}
+        alt=""
+        fetchPriority={priority}
+        loading={priority === "auto" ? undefined : "eager"}
+        draggable={false}
+        decoding="async"
+        className={fit === "contain"
+          ? `relative block max-h-full max-w-full h-auto w-auto object-contain rounded-[2px] motion-safe:transition-opacity motion-safe:duration-150 ${isLoaded ? "opacity-100" : "opacity-0"} ${framed ? "border border-[#a87f8c55] shadow-[0_10px_28px_rgba(16,5,10,0.62)]" : ""}`
+          : `relative block size-full object-cover motion-safe:transition-opacity motion-safe:duration-150 ${isLoaded ? "opacity-100" : "opacity-0"}`}
+        onLoad={() => setLoadedUrl(url)}
+        onError={() => setFailedUrl(url)}
+      />
+    </>
   );
 
   return fit === "contain" ? (
-    <div className="flex size-full items-center justify-center p-2.5 sm:p-3 bg-[radial-gradient(ellipse_at_50%_42%,#3a1a27_0%,#240f18_78%,#1c0c12_100%)]">
+    <div className="relative flex size-full items-center justify-center p-2.5 sm:p-3 bg-[radial-gradient(ellipse_at_50%_42%,#3a1a27_0%,#240f18_78%,#1c0c12_100%)]">
       {poster}
     </div>
-  ) : poster;
+  ) : (
+    <div className="relative size-full">
+      {poster}
+    </div>
+  );
 }
 
 const sentenceSegmenter = typeof Intl.Segmenter === "function"

@@ -32,6 +32,7 @@ export function useRoomRealtime({ roomId, enabled, onMatchFound, onRoomUpdated }
     let channel: RealtimeChannel | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
+    let needsResync = false;
 
     function scheduleCoalescedUpdate() {
       if (disposed || timer !== undefined) return;
@@ -70,7 +71,17 @@ export function useRoomRealtime({ roomId, enabled, onMatchFound, onRoomUpdated }
             if (!disposed) onRoomUpdatedRef.current();
           })
           .subscribe((status) => {
-            if (!disposed) setConnectedRoomId(status === "SUBSCRIBED" ? roomId : undefined);
+            if (disposed) return;
+            if (status === "SUBSCRIBED") {
+              setConnectedRoomId(roomId);
+              if (needsResync) {
+                needsResync = false;
+                onRoomUpdatedRef.current();
+              }
+            } else {
+              needsResync = true;
+              setConnectedRoomId(undefined);
+            }
           });
       } catch {
         if (!disposed) setConnectedRoomId(undefined);

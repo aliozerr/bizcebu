@@ -102,6 +102,7 @@ function FinishTime({ minutes, isSeries }: { minutes: number; isSeries: boolean 
 
 function voteSummary({ totalMembers, voterCount }: MatchRecord) {
   if (totalMembers === 2 && voterCount === 2) return "İkiniz de izlemek istediniz";
+  if (totalMembers > 2 && voterCount === totalMembers) return `${totalMembers} kişi de izlemek istedi`;
   const suffix = ["’ı", "’i", "’si", "’ü", "’ü", "’i", "’sı", "’si", "’i", "’u"];
   const tensSuffix = ["’ü", "’u", "’si", "’u", "’ı", "’si", "’ı", "’i", "’i", "’ı"];
   const ending = voterCount % 10

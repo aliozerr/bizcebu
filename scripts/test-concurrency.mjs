@@ -43,6 +43,37 @@ if (!isMainThread) {
   try {
     const host = randomUUID(), guest = randomUUID(), visitor = randomUUID();
     const settings = { mediaFormat: "both", selectedProviders: ["netflix", "prime"], preferShortRuntime: false };
+    const group = Array.from({ length: 4 }, () => randomUUID());
+    const avatar = "kopekbaligi";
+    const prefix = `@${avatar}|`;
+    const longName = "a".repeat(25);
+    let groupRoom = (await dispatch("create", group[0], "", {
+      ...settings, maxMembers: 4, selectedMood: "imdb_top", avatarId: avatar, nickname: longName
+    })).room;
+    const expectedName = longName.slice(0, 32 - prefix.length);
+    const stored = JSON.parse(readFileSync(process.env.BIZCEBU_DEV_STORE_PATH, "utf8"));
+    assert.equal(stored.profiles.find(p => p.guest_id === group[0]).nickname, prefix + expectedName);
+    assert.deepEqual([groupRoom.selfAvatarId, groupRoom.selfNickname], [avatar, expectedName]);
+    assert.equal(groupRoom.maxMembers, 4);
+    assert.equal(groupRoom.matchThreshold, 4);
+    assert.ok(groupRoom.deck.some(item => item.tmdbId === 508965));
+    assert.ok(groupRoom.deck.every(item => item.moodTags.includes("imdb_top")));
+    for (const [i, id] of group.slice(1).entries()) {
+      groupRoom = (await dispatch("join", id, groupRoom.code, { nickname: "Guest " + (i + 1), avatarId: "hilal" })).room;
+    }
+    assert.equal(groupRoom.members.length, 4);
+    assert.equal(groupRoom.pairLabel, expectedName + ", Guest 1, Guest 2, Guest 3");
+    await assert.rejects(dispatch("join", randomUUID(), groupRoom.code, {}), e => e.status === 409 && e.message === "Salon dolu.");
+    for (const [i, id] of group.entries()) {
+      const result = await dispatch("swipe", id, groupRoom.code, { decision: "like", mediaId: groupRoom.deck[0].id, roundNumber: 1 });
+      if (i < 3) {
+        assert.equal(result.matched, null);
+        assert.equal(result.room.activeMatch, null);
+      } else {
+        assert.equal(result.matched.voterCount, 4);
+        assert.equal(result.matched.totalMembers, 4);
+      }
+    }
     const codecHost = randomUUID(), codecGuest = randomUUID();
     const created = (await dispatch("create", codecHost, "", {
       ...settings, deckSize: 32, selectedMood: "bilimkurgu", avatarId: "kedi", nickname: " Ada "

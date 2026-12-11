@@ -1,5 +1,43 @@
 import type { CatalogItem, MoodId, PosterTheme, ProviderId } from "../types/bizcebu";
 
+export const IMDB_TOP_100_MOVIE_IDS = new Set([
+  278, 238, 155, 240, 389, 424, 122, 680, 120, 429, 13, 121, 550, 27205, 1891, 603,
+  769, 157336, 510, 807, 346, 1585, 274, 857, 598, 637, 497, 11, 280, 105, 129, 423,
+  101, 496243, 98, 8587, 73, 244786, 1124, 12477, 1422, 77338, 335, 11216, 348, 567,
+  797, 28, 77, 68718, 10681, 582, 599, 975, 299536, 694, 103, 324857, 670, 629, 19404,
+  4935, 128, 185, 539, 14, 207, 106646, 11324, 372058, 354912, 508965, 2062, 311, 1892,
+  641, 745, 489, 16869, 500, 62, 687163, 49026, 150540, 862, 808, 9806, 634649, 693134,
+  872585, 475557, 299534, 37165, 197, 120467, 426426, 24, 14160, 12, 194,
+]);
+export const IMDB_TOP_TV_IDS = new Set([
+  1396, 87108, 1398, 1438, 1399, 60059, 76331, 67070, 100088, 94605, 19885, 2316, 1668,
+  66732, 1408, 4613, 246, 60625, 46648, 60574, 70523, 42009, 62560, 63351, 1429,
+]);
+
+const genresByMood: Record<Exclude<MoodId, "imdb_top">, string[]> = {
+  hafif: ["Komedi", "Kara komedi", "Romantik komedi"],
+  aksiyon: ["Aksiyon", "Macera"],
+  bilimkurgu: ["Bilimkurgu", "Fantastik"],
+  gerilim: ["Gerilim", "Gizem"],
+  polisiye: ["Polisiye"],
+  romantik: ["Romantik", "Romantik komedi"],
+  dram: ["Dram", "Tarih", "Savaş", "Belgesel", "Politik", "Müzik"],
+  korku: ["Korku"],
+  animasyon: ["Animasyon"],
+  ailece: ["Aile", "Çocuk", "Animasyon"],
+};
+
+export function moodsFromGenres(genres: string[], mediaType?: string, tmdbId?: number, average = 0, votes = 0): MoodId[] {
+  const moods: MoodId[] = (Object.keys(genresByMood) as (keyof typeof genresByMood)[]).filter(mood =>
+    genresByMood[mood].some(genre => genres.includes(genre)));
+  const curated = mediaType && tmdbId !== undefined ? curatedSeedMoods.get(`${mediaType}:${tmdbId}`) : undefined;
+  if (curated && !moods.includes(curated)) moods.push(curated);
+  if (!moods.length) moods.push("dram");
+  const top = tmdbId !== undefined && (mediaType === "tv" ? IMDB_TOP_TV_IDS.has(tmdbId)
+    : mediaType === "movie" && (IMDB_TOP_100_MOVIE_IDS.has(tmdbId) || (average >= 8.1 && votes >= 8000)));
+  return top ? ["imdb_top", ...moods] : moods;
+}
+
 type Entry = [
   provider: ProviderId, type: "movie" | "tv", tmdb: number, title: string,
   year: number, minutes: number, genre: string, mood: MoodId, overview: string, titleUrl?: string
@@ -41,6 +79,10 @@ const entries: Entry[] = [
   ["tabii", "tv", 236079, "Kuzgun: Dipsiz Karanlık", 2023, 55, "Polisiye", "gerilim", "İnzivaya çekilen eski cinayet amiri Mehmet, birbirine aynı sembolle bağlanan cinayetleri çözmek üzere göreve çağrılır.", "https://www.tabii.com/tr/detail/191180/kuzgun-dipsiz-karanlik"],
 ];
 
+const curatedSeedMoods = new Map<string, MoodId>(
+  entries.map(([, mediaType, tmdbId, , , , , mood]) => [`${mediaType}:${tmdbId}`, mood])
+);
+
 const themes: PosterTheme[] = [
   { bg: "#43222f", accent: "#e2bfc4", ink: "#faeee9", motif: "window" },
   { bg: "#283538", accent: "#b4d2ca", ink: "#fbefdf", motif: "coast" },
@@ -57,7 +99,7 @@ export const catalog: CatalogItem[] = entries.map(([provider, mediaType, tmdbId,
   const verified = Boolean(titleUrl) || provider === "tod" || [426426, 492188, 416477, 108978, 106379, 10681, 150540, 976893].includes(tmdbId);
   return {
     id: tmdbId * 2 + Number(mediaType === "tv"), tmdbId, mediaType, titleTr, releaseYear, runtimeMinutes,
-    overviewTr, normalizedGenres: [genre], moodTags: [mood], voteAverage: 0,
+    overviewTr, normalizedGenres: [genre], moodTags: [...new Set([mood, ...moodsFromGenres([genre], mediaType, tmdbId)])], voteAverage: 0,
     providers: [provider], posterTheme: themes[(i + Math.floor(i / 8)) % themes.length],
     providerMeta: {
       [provider]: {

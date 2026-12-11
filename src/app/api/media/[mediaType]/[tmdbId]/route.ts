@@ -5,6 +5,7 @@ const maxEntries = 300;
 const ttl = 24 * 60 * 60 * 1000;
 const cache = new Map<string, { data: MediaDetailsExtra; expiresAt: number }>();
 const headers = { "Cache-Control": "public, max-age=3600, s-maxage=86400" };
+const noStoreHeaders = { "Cache-Control": "no-store" };
 const emptyDetails: MediaDetailsExtra = {
   overviewTr: null,
   director: null,
@@ -38,7 +39,7 @@ export async function GET(_request: Request, context: { params: Promise<{ mediaT
 
   const key = process.env.TMDB_API_KEY;
   const fallback = mediaType === "tv" ? { ...emptyDetails, seasonCount: null } : emptyDetails;
-  if (!key) return NextResponse.json({ details: fallback }, { headers });
+  if (!key) return NextResponse.json({ details: fallback }, { headers: noStoreHeaders });
 
   let details: MediaDetailsExtra;
   try {
@@ -52,7 +53,7 @@ export async function GET(_request: Request, context: { params: Promise<{ mediaT
       signal: AbortSignal.timeout(8000),
       cache: "no-store",
     });
-    if (!response.ok) return NextResponse.json({ details: fallback }, { headers });
+    if (!response.ok) return NextResponse.json({ details: fallback }, { headers: noStoreHeaders });
 
     const data = await response.json() as TmdbDetails;
     const youtube = data.videos?.results?.filter(video => video.site === "YouTube" && video.key) ?? [];
@@ -73,7 +74,7 @@ export async function GET(_request: Request, context: { params: Promise<{ mediaT
       ...(mediaType === "tv" ? { seasonCount: data.number_of_seasons ?? null } : {}),
     };
   } catch {
-    return NextResponse.json({ details: fallback }, { headers });
+    return NextResponse.json({ details: fallback }, { headers: noStoreHeaders });
   }
 
   if (cache.size >= maxEntries && !cache.has(cacheKey)) {

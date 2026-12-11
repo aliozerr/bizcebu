@@ -11,6 +11,7 @@ export type ProviderId =
 export type MediaFormat = "movie" | "tv" | "both";
 
 export type MoodId =
+  | "imdb_top"
   | "hafif"
   | "aksiyon"
   | "bilimkurgu"
@@ -23,29 +24,62 @@ export type MoodId =
   | "ailece";
 
 export type AvatarId =
+  | "kedi"
+  | "kopek"
+  | "tilki"
+  | "panda"
+  | "baykus"
+  | "robot"
+  | "uzayli"
+  | "hayalet"
+  | "aslan"
+  | "ejderha"
+  | "ayi"
+  | "koala"
+  | "tavsan"
+  | "ahtapot"
+  | "kopekbaligi"
+  | "tekboynuz"
+  | "dinozor"
+  | "kurukafa";
+
+export type LegacyAvatarId =
   | "hilal"
   | "yildiz"
-  | "kedi"
-  | "tilki"
   | "plak"
   | "fincan"
   | "gozluk"
   | "cicek";
 
+export type AnyAvatarId = AvatarId | LegacyAvatarId;
+
 export type DeckSize = 32 | 64 | 128 | 256;
+export type GroupSize = 2 | 3 | 4 | 5 | 6;
 
 export const DECK_SIZE_OPTIONS: readonly DeckSize[] = [32, 64, 128, 256] as const;
 export const DEFAULT_DECK_SIZE: DeckSize = 64;
+export const GROUP_SIZE_OPTIONS: readonly GroupSize[] = [2, 3, 4, 5, 6] as const;
+export const DEFAULT_GROUP_SIZE: GroupSize = 2;
 
 export const AVATAR_OPTIONS: readonly { id: AvatarId; label: string }[] = [
-  { id: "hilal", label: "Hilal" },
-  { id: "yildiz", label: "Yıldız" },
   { id: "kedi", label: "Kedi" },
+  { id: "kopek", label: "Köpek" },
   { id: "tilki", label: "Tilki" },
-  { id: "plak", label: "Plak" },
-  { id: "fincan", label: "Fincan" },
-  { id: "gozluk", label: "Gözlük" },
-  { id: "cicek", label: "Kamelya" },
+  { id: "panda", label: "Panda" },
+  { id: "baykus", label: "Baykuş" },
+  { id: "robot", label: "Robot" },
+  { id: "uzayli", label: "Uzaylı" },
+  { id: "hayalet", label: "Hayalet" },
+  { id: "aslan", label: "Aslan" },
+  { id: "ejderha", label: "Ejderha" },
+  { id: "ayi", label: "Ayı" },
+  { id: "koala", label: "Koala" },
+  { id: "tavsan", label: "Tavşan" },
+  { id: "ahtapot", label: "Ahtapot" },
+  { id: "kopekbaligi", label: "Köpekbalığı" },
+  { id: "tekboynuz", label: "Tek Boynuz" },
+  { id: "dinozor", label: "Dinozor" },
+  { id: "kurukafa", label: "Kurukafa" },
 ] as const;
 
 export type SwipeDecision = "like" | "pass" | "watched";
@@ -118,6 +152,7 @@ export const TR_PROVIDERS: readonly ProviderDefinition[] = [
 ] as const;
 
 export const MOOD_OPTIONS: readonly { id: MoodId; label: string }[] = [
+  { id: "imdb_top", label: "IMDb Top 100" },
   { id: "hafif", label: "Hafif" },
   { id: "aksiyon", label: "Aksiyon" },
   { id: "bilimkurgu", label: "Bilimkurgu" },
@@ -185,7 +220,7 @@ export interface MediaDetailsExtra {
 export interface RecentPairSpace {
   id: string;
   displayLabel: string;
-  memberAvatars?: (AvatarId | null)[];
+  memberAvatars?: (AnyAvatarId | null)[];
   lastRoomCode: string | null;
   totalSessions: number;
   matchCount: number;
@@ -195,7 +230,7 @@ export interface RecentPairSpace {
 export interface GuestProfile {
   guestId: string;
   nickname: string | null;
-  avatarId?: AvatarId | null;
+  avatarId?: AnyAvatarId | null;
   selectedProviders: ProviderId[];
   preferredFormat: MediaFormat;
   preferShortRuntime: boolean;
@@ -207,7 +242,7 @@ export interface GuestProfile {
 export interface RoomMember {
   guestId: string;
   displayName: string;
-  avatarId?: AvatarId | null;
+  avatarId?: AnyAvatarId | null;
   role: "host" | "guest";
   joinedAt: string;
   isSelf?: boolean;
@@ -238,13 +273,14 @@ export interface RoomSnapshot {
   selectedMood: MoodId | null;
   preferShortRuntime: boolean;
   deckSize?: DeckSize;
+  maxMembers?: number;
   matchThreshold: number;
   currentRound: number;
   isStaleForNewRound: boolean;
   selfRole: "host" | "guest" | "visitor";
   selfGuestId: string;
   selfNickname: string | null;
-  selfAvatarId?: AvatarId | null;
+  selfAvatarId?: AnyAvatarId | null;
   members: RoomMember[];
   deck: CatalogItem[];
   mySwipedIds: number[];
