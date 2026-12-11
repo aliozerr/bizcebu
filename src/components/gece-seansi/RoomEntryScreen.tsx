@@ -6,11 +6,11 @@ import { useRouter } from "next/navigation";
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { toast } from "sonner";
-import { DEFAULT_DECK_SIZE, type AvatarId, type DeckSize, type ProviderId, type RoomSnapshot } from "@/types/bizcebu";
+import { DEFAULT_DECK_SIZE, getProviderDefinition, type RoomSnapshot } from "@/types/bizcebu";
 import { HeroArches } from "./ArchMark";
-import { normalizeAvatar, AvatarBadge, AvatarPicker } from "./AvatarBadge";
+import { AvatarBadge, AvatarPicker } from "./AvatarBadge";
 import { requestJson, SessionHeader } from "./session-chrome";
-import { DeckSizeField, NicknameField, ProviderField } from "./SetupScreen";
+import { NicknameField, useGuestIdentity } from "./SetupScreen";
 
 function RoomHero({ children }: { children: ReactNode }) {
   return (
@@ -76,7 +76,7 @@ function RoomShare({ code }: { code: string }) {
           fgColor="#321621"
           title="Oda davet bağlantısının QR kodu"
         />
-        <figcaption>Telefondan devam et</figcaption>
+        <figcaption>Arkadaşını davet et</figcaption>
       </figure>
 
       <a className="gs-cta" href={whatsappUrl} target="_blank" rel="noopener noreferrer">
@@ -106,16 +106,16 @@ function RoomShare({ code }: { code: string }) {
 export default function RoomEntryScreen({ code }: { code: string }) {
   const router = useRouter();
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
-  const [avatarId, setAvatarId] = useState<AvatarId | null>(null);
-  const [deckSize, setDeckSize] = useState<DeckSize>(DEFAULT_DECK_SIZE);
-  const [nickname, setNickname] = useState("");
-  const [providers, setProviders] = useState<ProviderId[]>([]);
+  const { avatarId, nickname, updateIdentity } = useGuestIdentity();
   const [loadError, setLoadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [sending, setSending] = useState(false);
   const [canPreview, setCanPreview] = useState(false);
   const [startedRound, setStartedRound] = useState(false);
+  const [stayInLobby, setStayInLobby] = useState(false);
+  const [confirmFinalize, setConfirmFinalize] = useState(false);
+  const finalizeButton = useRef<HTMLButtonElement>(null);
 
   const roomPath = `/r/${encodeURIComponent(room?.code ?? code)}`;
   const apiPath = `/api/rooms/${encodeURIComponent(code)}`;
@@ -123,7 +123,11 @@ export default function RoomEntryScreen({ code }: { code: string }) {
   const isVisitor = room?.selfRole === "visitor";
   const isStale = Boolean(room?.isStaleForNewRound && !isVisitor);
   const isLobby = Boolean(room?.selfRole === "host" && room.members.length < (room.maxMembers ?? 2) && !isStale);
-  const shouldContinue = Boolean(room && !isVisitor && !isStale && !isLobby && !startedRound);
+  const shouldContinue = Boolean(room && !stayInLobby && !isVisitor && !isStale && !isLobby && !startedRound);
+
+  useEffect(() => {
+    setStayInLobby(new URLSearchParams(window.location.search).get("view") === "lobby");
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -133,10 +137,7 @@ export default function RoomEntryScreen({ code }: { code: string }) {
       .then(({ room }) => {
         if (controller.signal.aborted) return;
         setRoom(room);
-        setAvatarId(normalizeAvatar(room.selfAvatarId));
-        setDeckSize(room.deckSize ?? DEFAULT_DECK_SIZE);
-        setNickname(room.selfNickname ?? "");
-        setProviders(room.selectedProviders);
+        updateIdentity({ avatarId: room.selfAvatarId ?? null, nickname: room.selfNickname ?? "" });
       })
       .catch((cause: unknown) => {
         if (controller.signal.aborted) return;
@@ -144,14 +145,14 @@ export default function RoomEntryScreen({ code }: { code: string }) {
       });
 
     return () => controller.abort();
-  }, [apiPath, loadAttempt]);
+  }, [apiPath, loadAttempt, updateIdentity]);
 
   useEffect(() => {
     if (shouldContinue) router.replace(playPath);
   }, [playPath, router, shouldContinue]);
 
   useEffect(() => {
-    if (!isLobby) return;
+    if (!isLobby || sending) return;
 
     const controller = new AbortController();
     const previewTimer = window.setTimeout(() => setCanPreview(true), 5000);
@@ -181,22 +182,22 @@ export default function RoomEntryScreen({ code }: { code: string }) {
       window.clearTimeout(pollTimer);
       window.clearTimeout(previewTimer);
     };
-  }, [apiPath, isLobby]);
+  }, [apiPath, isLobby, sending]);
 
-  async function submitRoomAction(action: "join" | "round") {
-    if (sending) return;
-    if (action === "join" && providers.length === 0) {
-      setActionError("Devam etmek için en az bir platform seç.");
-      return;
-    }
+  async function submitRoomAction(action: "join" | "round" | "finalize") {
+    if (!room || sending) return;
 
-    const failure = action === "join" ? "Odaya katılınamadı. Tekrar dene." : "Yeni tur açılamadı. Tekrar dene.";
+    const failure = {
+      join: "Odaya katılınamadı. Tekrar dene.",
+      round: "Yeni tur açılamadı. Tekrar dene.",
+      finalize: "Oyun başlatılamadı. Tekrar dene.",
+    }[action];
     setActionError("");
     setSending(true);
     try {
       const body = action === "join"
-        ? { avatarId, nickname: nickname.trim(), selectedProviders: providers }
-        : { deckSize, preferShortRuntime: false };
+        ? { nickname: nickname.trim(), avatarId }
+        : action === "round" ? { expectedRound: room.currentRound } : {};
       const { room: updated } = await requestJson<{ room: RoomSnapshot }>(
         `${apiPath}/${action}`,
         {
@@ -207,7 +208,7 @@ export default function RoomEntryScreen({ code }: { code: string }) {
         failure,
       );
 
-      if (action === "join") {
+      if (action !== "round") {
         router.replace(`/r/${encodeURIComponent(updated.code)}/play`);
         return;
       }
@@ -252,9 +253,12 @@ export default function RoomEntryScreen({ code }: { code: string }) {
     );
   }
 
+  const maxMembers = room.maxMembers ?? 2;
+  const cardCount = room.selfRole === "visitor" ? (room.deckCount ?? (room.deck.length || room.deckSize || DEFAULT_DECK_SIZE)) : room.deck.length;
+
   if (isVisitor) {
     const host = room.members.find((member) => member.role === "host")?.displayName || "Arkadaşın";
-    const roomFull = room.members.length >= (room.maxMembers ?? 2);
+    const roomFull = room.members.length >= maxMembers;
 
     return (
       <main className="gs-stage gs-room">
@@ -263,7 +267,7 @@ export default function RoomEntryScreen({ code }: { code: string }) {
           {roomFull ? <>Bu oda <em>doldu.</em></> : <>{host} seni bu gece için <em>seçmeye çağırdı.</em></>}
         </RoomHero>
         <p className="gs-small mb-4 text-center">
-          {room.members.length} / {room.maxMembers ?? 2} kişi · {room.deckSize ?? DEFAULT_DECK_SIZE} kart
+          {room.members.length} / {maxMembers} kişi · {cardCount} kart
         </p>
         {roomFull ? (
           <div className="gs-entry-status">
@@ -276,9 +280,26 @@ export default function RoomEntryScreen({ code }: { code: string }) {
         ) : (
           <>
             <form id="room-join" className="gs-form" onSubmit={join} onChange={() => setActionError("")}>
-              <ProviderField label="Ortak platformlar" value={providers} onChange={setProviders} />
-              <NicknameField value={nickname} onChange={setNickname} />
-              <AvatarPicker value={avatarId} onChange={setAvatarId} fallbackInitial={nickname.trim() || "A"} />
+              <section aria-labelledby="gs-room-platforms">
+                <h2 id="gs-room-platforms" className="mb-2 text-sm font-semibold">Bu odanın platformları</h2>
+                <ul className="flex flex-wrap gap-1.5">
+                  {room.selectedProviders.map((id) => (
+                    <li key={id} className="gs-small rounded-full border border-[var(--line)] px-2.5 py-1">
+                      {getProviderDefinition(id).label}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+              <NicknameField
+                nickname={nickname}
+                avatarId={avatarId}
+                onChange={(value) => updateIdentity({ nickname: value })}
+              />
+              <AvatarPicker
+                value={avatarId}
+                onChange={(value) => updateIdentity({ avatarId: value })}
+                fallbackInitial={nickname.trim() || "A"}
+              />
             </form>
             <footer className="gs-footer">
               {actionError && <p className="gs-error" role="alert">{actionError}</p>}
@@ -293,16 +314,23 @@ export default function RoomEntryScreen({ code }: { code: string }) {
     );
   }
 
-  if (isStale) {
+  if (isStale && !stayInLobby) {
+    const seen = new Set<string>();
+    const matches = [...(room.activeMatch ? [room.activeMatch] : []), ...room.previousMatches].filter(({ id }) => {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+
     return (
       <main className="gs-stage gs-room">
         <SessionHeader label="Son salonun" />
         <RoomHero>{room.pairLabel || "Yeniden"} <em>birlikte seçin.</em></RoomHero>
         <section className="gs-history" aria-labelledby="gs-history-title">
           <h2 id="gs-history-title">Önceki ortak seçimler</h2>
-          {room.previousMatches.length > 0 ? (
+          {matches.length > 0 ? (
             <ul>
-              {room.previousMatches.map((match) => (
+              {matches.map((match) => (
                 <li key={match.id}>
                   <span>{match.media.titleTr}</span>
                   <span className="gs-small">{match.media.releaseYear}</span>
@@ -313,7 +341,6 @@ export default function RoomEntryScreen({ code }: { code: string }) {
             <p className="gs-small">Henüz ortak bir seçim yok.</p>
           )}
         </section>
-        <div className="mt-5"><DeckSizeField deckSize={deckSize} onChange={setDeckSize} /></div>
         <footer className="gs-footer">
           {actionError && <p className="gs-error" role="alert">{actionError}</p>}
           <button className="gs-cta" type="button" onClick={() => submitRoomAction("round")} disabled={sending}>
@@ -325,19 +352,71 @@ export default function RoomEntryScreen({ code }: { code: string }) {
     );
   }
 
+  const canFinalize = room.selfRole === "host" && room.members.length >= 2 && room.members.length < maxMembers;
+
   return (
     <main className="gs-stage gs-room">
       <SessionHeader label={startedRound ? "Yeni tur" : "Canlı lobi"} />
       <RoomHero>
         {startedRound ? <>Yeni tur <em>hazır.</em></> : <>Odan <em>hazır.</em></>}
       </RoomHero>
-      {isLobby && <p className="gs-live" role="status">{room.members.length} / {room.maxMembers ?? 2} kişi katıldı</p>}
-      <p className="gs-small mb-4 text-center">{room.maxMembers ?? 2} kişilik salon · {room.deckSize ?? DEFAULT_DECK_SIZE} kart</p>
+      {isLobby && <p className="gs-live" role="status">{room.members.length} / {maxMembers} kişi katıldı</p>}
+      <p className="gs-small mb-4 text-center">{maxMembers} kişilik salon · {cardCount} kart</p>
       <ul className="gs-members">{room.members.map(member => <li key={member.guestId}>
         <AvatarBadge size="sm" avatarId={member.avatarId} fallbackInitial={member.displayName} /><span>{member.displayName}</span>
       </li>)}</ul>
+      {stayInLobby && (
+        <Link className="gs-cta mb-4" href={playPath}>
+          Seçime devam et
+          <ArrowRight size={20} strokeWidth={1.5} aria-hidden="true" />
+        </Link>
+      )}
+      {canFinalize && (
+        <div className="mb-4 text-center">
+          <button
+            ref={finalizeButton}
+            type="button"
+            className="gs-plain rounded-[var(--radius)] border border-[var(--line)] px-3 disabled:opacity-60"
+            aria-expanded={confirmFinalize}
+            aria-controls="gs-finalize-confirm"
+            disabled={sending}
+            onClick={() => {
+              setActionError("");
+              setConfirmFinalize(!confirmFinalize);
+            }}
+          >
+            Bu {room.members.length} kişiyle başlat
+          </button>
+          <div id="gs-finalize-confirm" hidden={!confirmFinalize} className="mt-3">
+            <p className="gs-small">Yeni katılım kapanacak, mevcut oylar korunacak.</p>
+            <div className="gs-share-links">
+              <button
+                type="button"
+                className="gs-plain font-semibold disabled:opacity-60"
+                onClick={() => void submitRoomAction("finalize")}
+                disabled={sending}
+              >
+                {sending ? "Başlatılıyor…" : "Onayla"}
+              </button>
+              <button
+                type="button"
+                className="gs-plain disabled:opacity-60"
+                disabled={sending}
+                onClick={() => {
+                  setConfirmFinalize(false);
+                  setActionError("");
+                  finalizeButton.current?.focus();
+                }}
+              >
+                Vazgeç
+              </button>
+            </div>
+            {actionError && <p className="gs-error" role="alert">{actionError}</p>}
+          </div>
+        </div>
+      )}
       <RoomShare code={room.code} />
-      {(startedRound || canPreview || room.members.length >= 2) && (
+      {!stayInLobby && (startedRound || canPreview || room.members.length >= 2) && (
         <footer className="gs-footer">
           <Link className="gs-plain gs-preview" href={playPath}>
             Kartlara geç

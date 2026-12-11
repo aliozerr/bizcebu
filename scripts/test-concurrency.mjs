@@ -93,7 +93,9 @@ if (!isMainThread) {
     assert.equal(profile.recentSpace.displayLabel, paired.pairLabel);
     assert.equal(profile.preferredDeckSize, 32);
     assert.deepEqual(profile.selectedProviders, settings.selectedProviders);
-    const larger = (await dispatch("round", codecHost, created.code, { deckSize: 128 })).room;
+    await assert.rejects(dispatch("round", codecHost, created.code, { deckSize: 128 }),
+      { status: 409, message: "Diğer üyeler hâlâ seçim yapıyor." });
+    const larger = (await dispatch("round", codecHost, created.code, { deckSize: 128, expectedRound: 1, force: true })).room;
     assert.equal(larger.deckSize, 128);
     assert.deepEqual(larger.selectedProviders, settings.selectedProviders);
     const patched = (await dispatch("patch", codecHost, "", { deckSize: 256 })).profile;
@@ -127,12 +129,17 @@ if (!isMainThread) {
     await dispatch("shortlist", host, code, { matchId: again.id, shortlisted: true });
     const watched = { mediaId: second.id, roundNumber: 1, decision: "watched" };
     const afterWatched = await dispatch("swipe", host, code, watched);
-    assert(!afterWatched.room.deck.some(c => c.id === second.id));
-    assert(!(await read(guest)).deck.some(c => c.id === second.id));
+    assert.deepEqual(afterWatched.room.deck, room.deck);
+    assert.deepEqual(afterWatched.room.watchedMediaIds, [second.id]);
+    const guestView = await read(guest);
+    assert.deepEqual(guestView.deck, room.deck);
+    assert.deepEqual(guestView.watchedMediaIds, []);
     await dispatch("swipe", host, code, { ...watched, undo: true });
-    assert((await read(guest)).deck.some(c => c.id === second.id));
+    assert.deepEqual((await read()).watchedMediaIds, []);
+    assert.deepEqual((await read(guest)).deck, room.deck);
     await dispatch("swipe", host, code, watched);
     const roundTwo = (await dispatch("round", host, code, {})).room;
+    assert(!roundTwo.deck.some(c => c.id === second.id));
     assert.notEqual(roundTwo.deck[0].id, first.id);
     assert.equal(roundTwo.deck.at(-1).id, first.id);
     assert.deepEqual(roundTwo.deck, (await read(guest)).deck);

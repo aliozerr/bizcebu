@@ -2,7 +2,7 @@
 
 import { ArrowUpRight, Clock3, List, RotateCcw, X } from "lucide-react";
 import { motion, useReducedMotion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   getPlatformActionLink,
@@ -71,6 +71,35 @@ function PlatformLink({ item, providers, className }: {
   );
 }
 
+function DrawerSection({ title, entries, emptyMessage, providers }: {
+  title: string;
+  entries: { id: string | number; media: CatalogItem }[];
+  emptyMessage: string;
+  providers: ProviderId[];
+}) {
+  const titleId = useId();
+  return (
+    <section aria-labelledby={titleId} className="mt-4">
+      <h3 id={titleId} className="text-sm font-semibold text-[var(--mark,#e2bfc4)]">{title}</h3>
+      {entries.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--muted,#cfb9b8)]">{emptyMessage}</p>
+      ) : (
+        <ul>
+          {entries.map(({ id, media }) => (
+            <li key={id} className="flex items-center justify-between gap-3 border-b border-[var(--line,#b4a09c55)] py-2">
+              <span className="min-w-0">
+                <strong className="block wrap-anywhere text-sm font-semibold">{media.titleTr}</strong>
+                {media.runtimeMinutes > 0 && <span className="text-xs text-[var(--muted,#cfb9b8)]">{media.runtimeMinutes} dk</span>}
+              </span>
+              <PlatformLink item={media} providers={providers} className={`${control} shrink-0 text-xs`} />
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 function FinishTime({ minutes, isSeries }: { minutes: number; isSeries: boolean }) {
   const [now, setNow] = useState<number>();
   useEffect(() => {
@@ -121,10 +150,9 @@ export function MatchView({
   const animateEntrance = justRevealed && !reduceMotion;
   const item = match.media;
   const provider = getPlatformActionLink(item, preferredProviders);
-  const saved = shortlist.some(({ id }) => id === match.id) || match.isShortlisted;
-  const entries = Array.from(new Map(
-    [item, ...shortlist.map(({ media }) => media), ...likedItems].map((media) => [media.id, media]),
-  ).values());
+  const saved = shortlist.some(({ id }) => id === match.id);
+  const shortlistedMediaIds = new Set(shortlist.map(({ media }) => media.id));
+  const myLiked = likedItems.filter(({ id }) => !shortlistedMediaIds.has(id));
 
   useEffect(() => {
     heading.current?.focus({ preventScroll: true });
@@ -197,17 +225,18 @@ export function MatchView({
               <X aria-hidden="true" size={20} strokeWidth={1.5} />
             </button>
           </header>
-          <ul className="mt-3">
-            {entries.map((media) => (
-              <li key={media.id} className="flex items-center justify-between gap-3 border-b border-[var(--line,#b4a09c55)] py-2">
-                <span className="min-w-0">
-                  <strong className="block wrap-anywhere text-sm font-semibold">{media.titleTr}</strong>
-                  {media.runtimeMinutes > 0 && <span className="text-xs text-[var(--muted,#cfb9b8)]">{media.runtimeMinutes} dk</span>}
-                </span>
-                <PlatformLink item={media} providers={preferredProviders} className={`${control} shrink-0 text-xs`} />
-              </li>
-            ))}
-          </ul>
+          <DrawerSection
+            title="Ortak kısa liste"
+            entries={shortlist}
+            emptyMessage="Ortak kısa liste henüz boş."
+            providers={preferredProviders}
+          />
+          <DrawerSection
+            title="Bu turda beğendiklerin"
+            entries={myLiked.map(media => ({ id: media.id, media }))}
+            emptyMessage="Kısa liste dışında beğeni yok."
+            providers={preferredProviders}
+          />
           <button type="button" disabled={busy} className={`${primary} mt-4`} onClick={() => onShortlist(match.id, !saved)}>
             {saved ? "Bu seçimi listeden çıkar" : "Bu seçimi listeye kaydet"}
             <List aria-hidden="true" size={18} strokeWidth={1.5} />

@@ -109,16 +109,18 @@ export function SwipeCardBack({
       try {
         const response = await fetch(`/api/media/${item.mediaType}/${item.tmdbId}`, { signal: controller.signal });
         if (!response.ok) throw new Error(`Media details: ${response.status}`);
-        const { details }: { details: MediaExtra } = await response.json();
+        const payload: { details: MediaExtra; available?: boolean } = await response.json();
         if (!disposed && !controller.signal.aborted) {
-          mediaCache.delete(mediaKey);
-          while (mediaCache.size >= 48) {
-            const oldestKey = mediaCache.keys().next().value;
-            if (oldestKey === undefined) break;
-            mediaCache.delete(oldestKey);
+          if (payload.available !== false) {
+            mediaCache.delete(mediaKey);
+            while (mediaCache.size >= 48) {
+              const oldestKey = mediaCache.keys().next().value;
+              if (oldestKey === undefined) break;
+              mediaCache.delete(oldestKey);
+            }
+            mediaCache.set(mediaKey, payload.details);
           }
-          mediaCache.set(mediaKey, details);
-          setLoaded({ key: mediaKey, details });
+          setLoaded({ key: mediaKey, details: payload.details });
         }
       } catch {
         if (!disposed && (timedOut || !controller.signal.aborted)) setFailedKey(mediaKey);

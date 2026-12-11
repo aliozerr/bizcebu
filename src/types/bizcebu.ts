@@ -217,6 +217,11 @@ export interface MediaDetailsExtra {
   seasonCount?: number | null;
 }
 
+export interface MediaDetailsResponse {
+  details: MediaDetailsExtra;
+  available: boolean;
+}
+
 export interface RecentPairSpace {
   id: string;
   displayLabel: string;
@@ -273,6 +278,7 @@ export interface RoomSnapshot {
   selectedMood: MoodId | null;
   preferShortRuntime: boolean;
   deckSize?: DeckSize;
+  deckCount?: number;
   maxMembers?: number;
   matchThreshold: number;
   currentRound: number;
@@ -299,13 +305,14 @@ export interface RoomSnapshot {
  * GET  /api/guest                       -> { profile: GuestProfile }
  * PATCH /api/guest                      -> body { nickname?, selectedProviders?, preferredFormat?, preferShortRuntime? } -> { profile: GuestProfile }
  * POST /api/rooms                       -> body { mediaFormat, selectedProviders, selectedMood?, preferShortRuntime, nickname?, pairSpaceId? } -> { room: RoomSnapshot }
- * GET  /api/rooms/[code]                -> { room: RoomSnapshot }
+ * GET  /api/rooms/[code]                -> { room: RoomSnapshot } or 304 when If-None-Match matches
  * POST /api/rooms/[code]/join           -> body { nickname?, selectedProviders? } -> { room: RoomSnapshot }
+ * POST /api/rooms/[code]/finalize       -> { room: RoomSnapshot, matched: MatchRecord | null }
  * POST /api/rooms/[code]/swipe          -> body Swipe | { ops: Swipe[] } -> { room: RoomSnapshot, matched: MatchRecord | null }
  * Swipe                               -> { mediaId, decision: 'like'|'pass'|'watched', roundNumber, undo?: boolean }
- * POST /api/rooms/[code]/round          -> body { mediaFormat?, selectedProviders?, selectedMood?, preferShortRuntime? } -> { room: RoomSnapshot }
+ * POST /api/rooms/[code]/round          -> body { mediaFormat?, selectedProviders?, selectedMood?, preferShortRuntime?, expectedRound?, force? } -> { room: RoomSnapshot }
  * POST /api/rooms/[code]/shortlist      -> body { matchId, shortlisted?: boolean, watchedTogether?: boolean } -> { room: RoomSnapshot }
- * GET /api/media/[mediaType]/[tmdbId]   -> { details: MediaDetailsExtra }
+ * GET /api/media/[mediaType]/[tmdbId]   -> MediaDetailsResponse
  */
 export function getProviderDefinition(id: ProviderId): ProviderDefinition {
   return TR_PROVIDERS.find((p) => p.id === id) ?? TR_PROVIDERS[0];

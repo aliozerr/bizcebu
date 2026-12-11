@@ -2,7 +2,7 @@
 
 import { ArrowLeft, Link2 } from "lucide-react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { QRCodeSVG } from "qrcode.react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -24,8 +24,10 @@ type SwipePayload = Vote & { undo?: boolean };
 type PendingOp = SwipePayload & { opId: string };
 type RecordedVote = PendingOp & { item: CatalogItem };
 type Mutation =
-  | { endpoint: "round"; body: Record<string, never> }
+  | { endpoint: "round"; body: { expectedRound?: number; force?: true } }
+  | { endpoint: "finalize"; body: Record<string, never> }
   | { endpoint: "shortlist"; body: { matchId: string; shortlisted: boolean } };
+type RoomRequestBody = Mutation["body"] | SwipePayload | { ops: SwipePayload[] };
 
 function fingerprint(room: RoomSnapshot): string {
   return [
@@ -35,7 +37,8 @@ function fingerprint(room: RoomSnapshot): string {
     [...room.mySwipedIds].sort((a, b) => a - b).join(","),
     [...room.myLikedIds].sort((a, b) => a - b).join(","),
     [...room.watchedMediaIds].sort((a, b) => a - b).join(","),
-    room.shortlist.length,
+    room.shortlist.map((match) => match.id).sort().join(","),
+    room.maxMembers,
     room.members.map((member) => member.swipedCount).join(","),
     room.pairHistoryLinkedCount,
     room.isStaleForNewRound,
@@ -82,7 +85,11 @@ function revealWasStored(key: string): boolean {
   }
 }
 
-async function requestRoom(url: string, signal: AbortSignal, body?: Mutation["body"] | SwipePayload | { ops: SwipePayload[] }): Promise<RoomSnapshot> {
+function swipePayload({ mediaId, decision, roundNumber, undo }: PendingOp): SwipePayload {
+  return { mediaId, decision, roundNumber, undo };
+}
+
+async function requestRoom(url: string, signal: AbortSignal, body?: RoomRequestBody, etag?: string) {
   const controller = new AbortController();
   const abortFromParent = () => controller.abort(signal.reason);
   if (signal.aborted) abortFromParent();
@@ -92,17 +99,18 @@ async function requestRoom(url: string, signal: AbortSignal, body?: Mutation["bo
     const response = await fetch(url, {
       signal: controller.signal,
       cache: "no-store",
-      ...(body === undefined ? {} : {
+      ...(body === undefined ? { headers: etag ? { "If-None-Match": etag } : undefined } : {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }),
     });
+    if (body === undefined && response.status === 304) return null;
     const data = await response.json().catch(() => null);
     if (!response.ok || !data?.room) {
       throw new Error(typeof data?.error === "string" ? data.error : "Salonla iletişim kurulamadı.");
     }
-    return data.room;
+    return { room: data.room as RoomSnapshot, etag: response.headers.get("ETag") ?? undefined };
   } catch (error) {
     if (!signal.aborted && controller.signal.aborted) {
       throw new Error("Salonla bağlantı zaman aşımına uğradı.");
@@ -115,7 +123,9 @@ async function requestRoom(url: string, signal: AbortSignal, body?: Mutation["bo
 }
 
 function PlayRoom({ code }: { code: string }) {
+  const router = useRouter();
   const lobbyPath = `/r/${encodeURIComponent(code)}`;
+  const backPath = `${lobbyPath}?view=lobby`;
   const endpoint = `/api/rooms/${encodeURIComponent(code)}`;
   const [serverRoom, setServerRoom] = useState<RoomSnapshot>();
   const [pendingOps, setPendingOps] = useState<PendingOp[]>([]);
@@ -125,6 +135,7 @@ function PlayRoom({ code }: { code: string }) {
   const [restoredVote, setRestoredVote] = useState<PendingOp>();
   const [revealedMatchId, setRevealedMatchId] = useState<string>();
   const [pendingRoundReveal, setPendingRoundReveal] = useState<number | null>(null);
+  const [confirmFinalizeRound, setConfirmFinalizeRound] = useState<number>();
   const lastSeenRound = useRef<number | undefined>(undefined);
   const latestRoom = useRef<RoomSnapshot>(undefined);
   // Handlers and the drain share the queue before React commits the next render.
@@ -134,6 +145,8 @@ function PlayRoom({ code }: { code: string }) {
   const activeDrain = useRef<Promise<void>>(null);
   const inFlightOpIds = useRef(new Set<string>());
   const inFlightRead = useRef<AbortController>(null);
+  const lastEtagRef = useRef<string>(undefined);
+  const lastKeepaliveBatch = useRef<string>(undefined);
   const readAgain = useRef(false);
   const mutationVersion = useRef(0);
   const lifetime = useRef<AbortController>(null);
@@ -154,11 +167,14 @@ function PlayRoom({ code }: { code: string }) {
   const acceptRoom = useCallback((snapshot: RoomSnapshot, fromPost = false) => {
     const current = latestRoom.current;
     setReadError("");
-    if (fromPost) mutationVersion.current++;
+    if (fromPost) {
+      mutationVersion.current++;
+      lastEtagRef.current = undefined;
+    }
     if (current && (snapshot.currentRound < current.currentRound
       || (snapshot.currentRound === current.currentRound && snapshot.lastActivityAt < current.lastActivityAt
-        && (!fromPost || !snapshot.activeMatch || current.activeMatch)))) return;
-    if (!fromPost && current && fingerprint(current) === fingerprint(snapshot)) return;
+        && (!fromPost || !snapshot.activeMatch || current.activeMatch)))) return false;
+    if (!fromPost && current && fingerprint(current) === fingerprint(snapshot)) return true;
 
     if (lastSeenRound.current !== undefined && snapshot.currentRound > lastSeenRound.current) {
       const key = `bizcebu:round:${snapshot.id}:${snapshot.currentRound}`;
@@ -176,10 +192,12 @@ function PlayRoom({ code }: { code: string }) {
       votes.current = [];
       setRestoredVote(undefined);
     }
-    const remaining = queue.current.filter(({ roundNumber, undo }) =>
-      roundNumber > snapshot.currentRound || (roundNumber === snapshot.currentRound && (!snapshot.activeMatch || Boolean(undo))),
+    const hasPendingUndo = queue.current.some(op => op.roundNumber === snapshot.currentRound && Boolean(op.undo));
+    const remaining = queue.current.filter(({ roundNumber }) =>
+      roundNumber > snapshot.currentRound || (roundNumber === snapshot.currentRound && (!snapshot.activeMatch || hasPendingUndo)),
     );
     if (remaining.length !== queue.current.length) replaceQueue(remaining);
+    return true;
   }, [replaceQueue]);
 
   const refresh = useCallback(async (recheck = false) => {
@@ -194,12 +212,16 @@ function PlayRoom({ code }: { code: string }) {
     const startedAtVersion = mutationVersion.current;
     inFlightRead.current = controller;
     try {
-      const snapshot = await requestRoom(endpoint, controller.signal);
+      const result = await requestRoom(endpoint, controller.signal, undefined, lastEtagRef.current);
       if (controller.signal.aborted) return;
-      if (startedAtVersion === mutationVersion.current) acceptRoom(snapshot);
-      else readAgain.current = true;
+      if (startedAtVersion !== mutationVersion.current) {
+        readAgain.current = true;
+      } else if (result && acceptRoom(result.room)) {
+        lastEtagRef.current = result.etag;
+      }
     } catch (error) {
       if (!controller.signal.aborted && startedAtVersion === mutationVersion.current) {
+        lastEtagRef.current = undefined;
         setReadError(error instanceof Error ? error.message : "Salon yüklenemedi.");
       }
     } finally {
@@ -223,21 +245,44 @@ function PlayRoom({ code }: { code: string }) {
     onRoomUpdated: refreshFromBroadcast,
   });
 
+  const flushOnExit = useCallback(() => {
+    if (queue.current.length === 0) return;
+    const batch = queue.current.slice(0, 25);
+    const batchKey = batch.map(({ opId }) => opId).join(",");
+    if (lastKeepaliveBatch.current === batchKey) return;
+    lastKeepaliveBatch.current = batchKey;
+    void fetch(`${endpoint}/swipe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ops: batch.map(swipePayload) }),
+      keepalive: true,
+    }).then(response => {
+      if (!response.ok) throw new Error("Seçimler kaydedilemedi.");
+    }).catch(() => {
+      if (lastKeepaliveBatch.current === batchKey) lastKeepaliveBatch.current = undefined;
+    });
+  }, [endpoint]);
+
   useEffect(() => {
     const controller = new AbortController();
     lifetime.current = controller;
     const read = () => { void refresh(); };
     read();
     document.addEventListener("visibilitychange", read);
+    window.addEventListener("pagehide", flushOnExit);
+    window.addEventListener("beforeunload", flushOnExit);
     return () => {
+      flushOnExit();
       lifetime.current = null;
       controller.abort();
       inFlightRead.current?.abort();
       inFlightRead.current = null;
       readAgain.current = false;
       document.removeEventListener("visibilitychange", read);
+      window.removeEventListener("pagehide", flushOnExit);
+      window.removeEventListener("beforeunload", flushOnExit);
     };
-  }, [refresh]);
+  }, [flushOnExit, refresh]);
 
   useEffect(() => {
     if (connected) void refresh();
@@ -261,11 +306,12 @@ function PlayRoom({ code }: { code: string }) {
         batch.push(op);
       }
       const batchIds = new Set(batch.map(({ opId }) => opId));
-      const ops = batch.map(({ mediaId, decision, roundNumber, undo }) => ({ mediaId, decision, roundNumber, undo }));
+      const ops = batch.map(swipePayload);
       for (const opId of batchIds) inFlightOpIds.current.add(opId);
       try {
-        const snapshot = await requestRoom(`${endpoint}/swipe`, signal, ops.length === 1 ? ops[0] : { ops });
-        if (!signal.aborted) {
+        const result = await requestRoom(`${endpoint}/swipe`, signal, ops.length === 1 ? ops[0] : { ops });
+        if (result && !signal.aborted) {
+          const snapshot = result.room;
           acceptRoom(snapshot, true);
           if (ops.length > 1 && !snapshot.activeMatch) {
             const lastOpByMediaId = new Map(ops.map(op => [op.mediaId, op]));
@@ -351,10 +397,10 @@ function PlayRoom({ code }: { code: string }) {
       if (activeDrain.current) await activeDrain.current;
       if (signal.aborted) return;
       const current = latestRoom.current;
-      if (mutation.endpoint === "round" && (current?.currentRound !== startingRoom.currentRound
+      if (mutation.endpoint !== "shortlist" && (current?.currentRound !== startingRoom.currentRound
         || current.activeMatch?.id !== startingRoom.activeMatch?.id)) return;
-      const snapshot = await requestRoom(`${endpoint}/${mutation.endpoint}`, signal, mutation.body);
-      if (!signal.aborted) acceptRoom(snapshot, true);
+      const result = await requestRoom(`${endpoint}/${mutation.endpoint}`, signal, mutation.body);
+      if (result && !signal.aborted) acceptRoom(result.room, true);
     } catch (error) {
       if (!signal.aborted) toast.error(error instanceof Error ? error.message : "İşlem kaydedilemedi.");
     } finally {
@@ -366,8 +412,13 @@ function PlayRoom({ code }: { code: string }) {
     }
   }
 
-  function newRound() {
-    void write({ endpoint: "round", body: {} });
+  function newRound(force = false) {
+    void write({ endpoint: "round", body: { expectedRound: latestRoom.current?.currentRound, ...(force ? { force: true } : {}) } });
+  }
+
+  function finalizeRoom() {
+    setConfirmFinalizeRound(undefined);
+    void write({ endpoint: "finalize", body: {} });
   }
 
   function setShortlisted(matchId: string, shortlisted: boolean) {
@@ -448,7 +499,9 @@ function PlayRoom({ code }: { code: string }) {
     ? room?.pairLabel || `${members[0].displayName} & ${members[1].displayName}`
     : `${members[0].displayName}, ${members[1].displayName} +${count - 2}`;
   const partnersSwiping = partners.some(member => room && member.swipedCount < room.deck.length);
-  const waitingForPartner = count < maxMembers || partnersSwiping;
+  const finishedCount = room?.members.filter(member => member.swipedCount >= room.deck.length).length ?? 0;
+  const allMembersFinished = count >= maxMembers && finishedCount === count;
+  const canFinalize = room?.selfRole === "host" && count >= 2 && count < maxMembers && !match;
   let liveLabel = "Gece Seansı";
   if (room?.selfRole === "visitor") liveLabel = "Davetli girişi";
   else if (room && count < maxMembers) liveLabel = maxMembers === 2 ? "Partnerin bekleniyor" : `${count} / ${maxMembers} kişi katıldı`;
@@ -471,9 +524,20 @@ function PlayRoom({ code }: { code: string }) {
   return (
     <div className="min-h-svh overscroll-none bg-[#1c0c12] text-[var(--ink,#faeee9)] [font-family:var(--body,var(--font-jakarta)),sans-serif]">
       <div className="relative mx-auto w-full max-w-[460px] md:py-6">
-        <main className={`${room && room.selfRole !== "visitor" && !match ? "max-sm:h-svh" : ""} relative isolate flex min-h-svh w-full flex-col overflow-x-clip bg-[var(--bg,#321621)] bg-[image:var(--surface)] px-5 pt-[env(safe-area-inset-top)] pb-[max(16px,env(safe-area-inset-bottom))] sm:px-8 md:min-h-[calc(100svh-48px)] md:border md:border-[#b4a09c55]`}>
+        <main className={`${room && room.selfRole !== "visitor" && !match ? "max-sm:h-svh" : ""} ${canFinalize ? "[--play-deck-min-height:300px]" : ""} relative isolate flex min-h-svh w-full flex-col overflow-x-clip bg-[var(--bg,#321621)] bg-[image:var(--surface)] px-5 pt-[env(safe-area-inset-top)] pb-[max(16px,env(safe-area-inset-bottom))] sm:px-8 md:min-h-[calc(100svh-48px)] md:border md:border-[#b4a09c55]`}>
           <header className="grid min-h-[clamp(56px,8svh,76px)] grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-2.5 border-b border-[var(--line,#b4a09c55)]">
-            <Link href={lobbyPath} className={iconButton} aria-label="Salona dön">
+            <Link
+              href={backPath}
+              className={iconButton}
+              aria-label="Salona dön"
+              onNavigate={(event) => {
+                if (queue.current.length === 0) return;
+                event.preventDefault();
+                void drainQueue().finally(() => {
+                  if (lifetime.current) router.push(backPath);
+                });
+              }}
+            >
               <ArrowLeft size={20} strokeWidth={1.5} aria-hidden="true" />
             </Link>
             <div className="min-w-0 text-center">
@@ -506,6 +570,24 @@ function PlayRoom({ code }: { code: string }) {
             </p>
           )}
 
+          {canFinalize && (
+            <div className="mt-1.5 flex shrink-0 items-center justify-between gap-2 rounded-[3px] bg-[#5d324555] px-2.5 text-xs text-[var(--muted,#cfb9b8)]">
+              {confirmFinalizeRound === room.currentRound ? (
+                <>
+                  <p>Yeni katılım kapanacak.</p>
+                  <div className="flex shrink-0 items-center gap-3">
+                    <button type="button" disabled={busy} className="min-h-8 font-semibold text-[var(--ink,#faeee9)] disabled:opacity-45" onClick={finalizeRoom}>Onayla</button>
+                    <button type="button" className="min-h-8" onClick={() => setConfirmFinalizeRound(undefined)}>Vazgeç</button>
+                  </div>
+                </>
+              ) : (
+                <button type="button" disabled={busy} className="min-h-8 font-semibold hover:text-[var(--ink,#faeee9)] disabled:opacity-45" onClick={() => setConfirmFinalizeRound(room.currentRound)}>
+                  Bu {count} kişiyle devam et
+                </button>
+              )}
+            </div>
+          )}
+
           {!room ? (
             <section className="grid grow content-center justify-items-start gap-4 py-14" role="status">
               <h1 className={`${serif} text-[clamp(32px,9vw,43px)]`}>{readError ? "Salon yüklenemedi" : "Salon açılıyor…"}</h1>
@@ -533,7 +615,7 @@ function PlayRoom({ code }: { code: string }) {
                 preferredProviders={room.selectedProviders}
                 busy={busy}
                 justRevealed={wasRevealed}
-                onNewRound={newRound}
+                onNewRound={() => newRound()}
                 onShortlist={setShortlisted}
               />
             )
@@ -547,7 +629,10 @@ function PlayRoom({ code }: { code: string }) {
               restoredMediaId={restoring?.mediaId}
               canUndo={Boolean(lastVote)}
               busy={busy || pendingRoundReveal !== null}
-              waitingForPartner={waitingForPartner}
+              isHost={room.selfRole === "host"}
+              allMembersFinished={allMembersFinished}
+              finishedCount={finishedCount}
+              totalMembers={maxMembers}
               stale={room.isStaleForNewRound}
               claimNudge={claimNudge}
               onDecision={vote}
@@ -572,7 +657,7 @@ function PlayRoom({ code }: { code: string }) {
             </dl>
           </section>
           <section className="border-t border-[var(--line,#b4a09c55)] pt-4">
-            <h2 className="font-semibold text-[var(--ink,#faeee9)]">Telefondan devam et</h2>
+            <h2 className="font-semibold text-[var(--ink,#faeee9)]">Arkadaşını davet et</h2>
             {inviteUrl && (
               <QRCodeSVG aria-label="Salon davet linkinin QR kodu" value={inviteUrl} size={104} marginSize={4} bgColor="#ded0c9" fgColor="#301721" className="mt-2 block h-auto max-w-full rounded-[3px]" />
             )}

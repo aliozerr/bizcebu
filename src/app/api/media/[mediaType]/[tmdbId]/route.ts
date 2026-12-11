@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import type { MediaDetailsExtra } from "@/types/bizcebu";
+import type { MediaDetailsExtra, MediaDetailsResponse } from "@/types/bizcebu";
 
 const maxEntries = 300;
 const ttl = 24 * 60 * 60 * 1000;
@@ -33,13 +33,14 @@ export async function GET(_request: Request, context: { params: Promise<{ mediaT
   const cacheKey = `${mediaType}:${id}`;
   const cached = cache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    return NextResponse.json({ details: cached.data }, { headers });
+    return NextResponse.json<MediaDetailsResponse>({ details: cached.data, available: true }, { headers });
   }
   cache.delete(cacheKey);
 
   const key = process.env.TMDB_API_KEY;
   const fallback = mediaType === "tv" ? { ...emptyDetails, seasonCount: null } : emptyDetails;
-  if (!key) return NextResponse.json({ details: fallback }, { headers: noStoreHeaders });
+  const unavailable = () => NextResponse.json<MediaDetailsResponse>({ details: fallback, available: false }, { headers: noStoreHeaders });
+  if (!key) return unavailable();
 
   let details: MediaDetailsExtra;
   try {
@@ -53,7 +54,7 @@ export async function GET(_request: Request, context: { params: Promise<{ mediaT
       signal: AbortSignal.timeout(8000),
       cache: "no-store",
     });
-    if (!response.ok) return NextResponse.json({ details: fallback }, { headers: noStoreHeaders });
+    if (!response.ok) return unavailable();
 
     const data = await response.json() as TmdbDetails;
     const youtube = data.videos?.results?.filter(video => video.site === "YouTube" && video.key) ?? [];
@@ -74,7 +75,7 @@ export async function GET(_request: Request, context: { params: Promise<{ mediaT
       ...(mediaType === "tv" ? { seasonCount: data.number_of_seasons ?? null } : {}),
     };
   } catch {
-    return NextResponse.json({ details: fallback }, { headers: noStoreHeaders });
+    return unavailable();
   }
 
   if (cache.size >= maxEntries && !cache.has(cacheKey)) {
@@ -82,5 +83,5 @@ export async function GET(_request: Request, context: { params: Promise<{ mediaT
     if (oldestKey !== undefined) cache.delete(oldestKey);
   }
   cache.set(cacheKey, { data: details, expiresAt: Date.now() + ttl });
-  return NextResponse.json({ details }, { headers });
+  return NextResponse.json<MediaDetailsResponse>({ details, available: true }, { headers });
 }

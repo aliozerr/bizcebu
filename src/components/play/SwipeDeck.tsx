@@ -17,17 +17,45 @@ export interface SwipeDeckProps {
   restoredMediaId?: number;
   canUndo: boolean;
   busy: boolean;
-  waitingForPartner: boolean;
+  isHost: boolean;
+  allMembersFinished: boolean;
+  finishedCount: number;
+  totalMembers: number;
   stale: boolean;
   claimNudge: () => boolean;
   onDecision: (id: number, decision: SwipeDecision) => void;
   onUndo: () => void;
-  onNewRound: () => void;
+  onNewRound: (force: boolean) => void;
 }
 
 const control = "inline-flex items-center gap-1.5 rounded-[3px] hover:text-[#faeee9] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f0cbd2] disabled:opacity-45";
 const serif = "font-normal leading-none tracking-[-.045em] [font-family:var(--display,var(--font-playfair,Didot)),serif]";
 const slots = [0, 1, 2] as const;
+
+function ForceNewRound({ busy, onConfirm }: { busy: boolean; onConfirm: () => void }) {
+  const [confirming, setConfirming] = useState(false);
+
+  if (!confirming) {
+    return (
+      <button type="button" disabled={busy} className={`${control} min-h-11 border border-[var(--line,#b4a09c55)] px-3 text-sm`} onClick={() => setConfirming(true)}>
+        Yine de yeni tur aç
+      </button>
+    );
+  }
+
+  return (
+    <div className="text-sm">
+      <p>Bu tur kapanacak ve yeni deste açılacak.</p>
+      <div className="flex flex-wrap gap-x-4">
+        <button type="button" disabled={busy} className={`${control} min-h-11 font-semibold`} onClick={() => {
+          setConfirming(false);
+          onConfirm();
+        }}>Onayla</button>
+        <button type="button" className={`${control} min-h-11 text-[var(--muted,#cfb9b8)]`} onClick={() => setConfirming(false)}>Vazgeç</button>
+      </div>
+    </div>
+  );
+}
 
 interface ExitingCard {
   id: number;
@@ -81,7 +109,7 @@ function SwipeExit({ exit, preferredProviders, onComplete }: {
 
 export function SwipeDeck({
   deck, mySwipedIds, watchedMediaIds, preferredProviders, restoredMediaId, canUndo, busy,
-  waitingForPartner, stale, claimNudge, onDecision, onUndo, onNewRound,
+  isHost, allMembersFinished, finishedCount, totalMembers, stale, claimNudge, onDecision, onUndo, onNewRound,
 }: SwipeDeckProps) {
   const card = useRef<SwipeCardHandle>(null);
   const visibleIds = useRef<number[]>([]);
@@ -110,6 +138,7 @@ export function SwipeDeck({
     .slice(0, 3);
   const activeId = visible[0]?.id;
   const hasActiveCard = activeId !== undefined && !stale;
+  const staleWithCardsLeft = stale && activeId !== undefined;
   const promotionX = exiting.at(-1)?.startX ?? 0;
 
   useLayoutEffect(() => {
@@ -184,7 +213,7 @@ export function SwipeDeck({
         </span>
       </header>
 
-      <div className="relative mr-[13px] ml-[9px] min-h-[360px] max-h-[640px] flex-1 sm:flex-none sm:h-[clamp(480px,calc(100svh-252px),640px)]">
+      <div className="relative mr-[13px] ml-[9px] min-h-[360px] max-h-[640px] flex-1 max-sm:min-h-[var(--play-deck-min-height,360px)] sm:flex-none sm:h-[clamp(480px,calc(100svh-252px),640px)]">
         {hasActiveCard && visible.map((item, index) => ({ item, slot: slots[index] })).reverse().map(({ item, slot }) => (
           <SwipeCard
             key={item.id}
@@ -202,19 +231,25 @@ export function SwipeDeck({
         {!hasActiveCard && (
           <section className="absolute inset-0 grid h-full content-center justify-items-start gap-4 rounded-[3px] border border-[var(--line,#b4a09c55)] bg-[var(--soft,#542a3b)] px-6 py-9 sm:px-[30px]">
             <h2 className={`${serif} max-w-[16ch] text-[clamp(32px,9vw,41px)]`}>
-              {stale ? "Yeni bir tura hazır mısınız?" : waitingForPartner ? "Kartlarını bitirdin" : "Bu turda ortak seçim çıkmadı"}
+              {staleWithCardsLeft ? "Yeni bir tura hazır mısınız?" : allMembersFinished ? "Bu turda ortak seçim çıkmadı." : "Kartlarını bitirdin"}
             </h2>
-            {!stale && waitingForPartner && (
-              <p className="max-w-[29ch] text-sm text-[var(--muted,#cfb9b8)]">Partnerinin seçimini burada bekleyebilirsin.</p>
+            {allMembersFinished || staleWithCardsLeft ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onNewRound(false)}
+                className={`${control} mt-1 min-h-11 bg-[#ded0c9] px-3.5 text-sm font-semibold text-[#301721] hover:bg-[#f3e1db] hover:text-[#301721]`}
+              >
+                <RotateCcw aria-hidden="true" size={16} strokeWidth={1.5} /> Yeni tur başlat
+              </button>
+            ) : (
+              <>
+                <p role="status" className="max-w-[29ch] text-sm text-[var(--muted,#cfb9b8)]">
+                  Diğer üyeler hâlâ seçiyor ({finishedCount}/{totalMembers} bitirdi). Ortak seçim burada açılacak.
+                </p>
+                {isHost && <ForceNewRound busy={busy} onConfirm={() => onNewRound(true)} />}
+              </>
             )}
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onNewRound}
-              className={`${control} mt-1 min-h-11 bg-[#ded0c9] px-3.5 text-sm font-semibold text-[#301721] hover:bg-[#f3e1db] hover:text-[#301721]`}
-            >
-              <RotateCcw aria-hidden="true" size={16} strokeWidth={1.5} /> Yeni tur başlat
-            </button>
           </section>
         )}
         <div inert className="pointer-events-none absolute inset-0 z-30">

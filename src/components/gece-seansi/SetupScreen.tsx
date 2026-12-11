@@ -3,10 +3,11 @@
 import { ArrowRight, Check } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import {
   DEFAULT_DECK_SIZE, GROUP_SIZE_OPTIONS, DEFAULT_GROUP_SIZE, type GroupSize,
   DECK_SIZE_OPTIONS,
+  type AnyAvatarId,
   type AvatarId,
   type DeckSize,
   MOOD_OPTIONS,
@@ -72,28 +73,66 @@ export function ProviderField({
   );
 }
 
+function nicknameLimit(avatarId: AvatarId | null): number {
+  const maxNameLength = avatarId ? 32 - avatarId.length - 2 : 32;
+  return maxNameLength;
+}
+
+export function useGuestIdentity() {
+  const [identity, setIdentity] = useState<{ avatarId: AvatarId | null; nickname: string }>({
+    avatarId: null,
+    nickname: "",
+  });
+
+  const updateIdentity = useCallback((updates: { avatarId?: AnyAvatarId | null; nickname?: string }) => {
+    setIdentity((current) => {
+      const avatarId = updates.avatarId === undefined ? current.avatarId : normalizeAvatar(updates.avatarId);
+      const maxNameLength = nicknameLimit(avatarId);
+      const nickname = updates.nickname ?? current.nickname;
+      return { avatarId, nickname: nickname.slice(0, maxNameLength).replace(/[\uD800-\uDBFF]$/, "") };
+    });
+  }, []);
+
+  return { ...identity, updateIdentity };
+}
+
 export function NicknameField({
-  value,
+  nickname,
+  avatarId,
   onChange,
 }: {
-  value: string;
+  nickname: string;
+  avatarId: AvatarId | null;
   onChange: (value: string) => void;
 }) {
+  const id = useId();
+  const maxNameLength = nicknameLimit(avatarId);
+  const showCount = nickname.length >= maxNameLength - 4;
+
   return (
-    <label className="gs-field gs-name">
-      <span>
-        Adın <span className="gs-optional">İsteğe bağlı</span>
-      </span>
+    <div className="gs-field gs-name">
+      <div className="flex items-baseline justify-between gap-2">
+        <label htmlFor={id}>
+          Adın <span className="gs-optional">İsteğe bağlı</span>
+        </label>
+        {showCount && (
+          <span id={`${id}-count`} className="gs-small font-normal tabular-nums">
+            {nickname.length}/{maxNameLength}
+          </span>
+        )}
+      </div>
       <input
+        id={id}
         className="gs-text-input"
         name="nickname"
         autoComplete="nickname"
-        maxLength={32}
+        maxLength={maxNameLength}
+        aria-describedby={showCount ? `${id}-count` : undefined}
         placeholder="Örn. Deniz"
-        value={value}
+        value={nickname}
         onChange={(event) => onChange(event.target.value)}
       />
-    </label>
+    </div>
   );
 }
 
@@ -121,9 +160,8 @@ export default function SetupScreen() {
   const [providers, setProviders] = useState<ProviderId[]>(["netflix", "prime"]);
   const [mood, setMood] = useState<MoodId | null>(null);
   const [maxMembers, setMaxMembers] = useState<GroupSize>(DEFAULT_GROUP_SIZE);
-  const [avatarId, setAvatarId] = useState<AvatarId | null>(null);
+  const { avatarId, nickname, updateIdentity } = useGuestIdentity();
   const [deckSize, setDeckSize] = useState<DeckSize>(DEFAULT_DECK_SIZE);
-  const [nickname, setNickname] = useState("");
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
@@ -140,12 +178,14 @@ export default function SetupScreen() {
     )
       .then(({ profile }) => {
         if (!mounted) return;
-        if (!edited.current.has("avatar")) setAvatarId(normalizeAvatar(profile.avatarId));
+        updateIdentity({
+          ...(!edited.current.has("avatar") ? { avatarId: profile.avatarId ?? null } : {}),
+          ...(!edited.current.has("nickname") ? { nickname: profile.nickname ?? "" } : {}),
+        });
         if (!edited.current.has("deck")) setDeckSize(profile.preferredDeckSize ?? DEFAULT_DECK_SIZE);
         setRecentSpace(profile.recentSpace);
         if (!edited.current.has("format")) setFormat(profile.preferredFormat);
         if (!edited.current.has("providers")) setProviders(profile.selectedProviders);
-        if (!edited.current.has("nickname")) setNickname(profile.nickname ?? "");
       })
       .catch(() => {
         // Oda açma isteği de misafir oturumu oluşturabilir.
@@ -160,7 +200,7 @@ export default function SetupScreen() {
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, []);
+  }, [updateIdentity]);
 
   async function openRoom(pairSpaceId?: string) {
     if (loadingProfile || sending) return;
@@ -332,15 +372,16 @@ export default function SetupScreen() {
         }} />
 
         <NicknameField
-          value={nickname}
+          nickname={nickname}
+          avatarId={avatarId}
           onChange={(value) => {
             edited.current.add("nickname");
-            setNickname(value);
+            updateIdentity({ nickname: value });
           }}
         />
         <AvatarPicker value={avatarId} fallbackInitial={nickname.trim() || "A"} onChange={value => {
           edited.current.add("avatar");
-          setAvatarId(value);
+          updateIdentity({ avatarId: value });
         }} />
       </form>
 

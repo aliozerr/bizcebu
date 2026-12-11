@@ -1,6 +1,7 @@
 // TMDB TR katalog senkronizasyonu
 // Çalıştırma: node --env-file=.env.local scripts/sync-tmdb-catalog.mjs
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { createClient } from "@supabase/supabase-js";
 
 import { moodsFromGenres } from "../src/lib/catalog-data.ts";
@@ -28,13 +29,13 @@ const table = () => db.from("tr_media_catalog");
 
 // Keşif ayarları: [popüler sayfa sayısı, puana göre sayfa sayısı, en az oy].
 const TR_PROVIDERS = {
-  netflix: { id: 8, accessType: "verified_tmdb", movie: [6, 4, 150], tv: [5, 3, 100] },
-  prime: { id: 119, accessType: "verified_tmdb", movie: [4, 3, 100], tv: [3, 2, 60] },
-  disney: { id: 337, accessType: "verified_tmdb", movie: [5, 3, 120], tv: [4, 2, 60] },
-  max: { id: 1899, accessType: "verified_tmdb", movie: [4, 3, 100], tv: [3, 2, 60] },
-  mubi: { id: 11, accessType: "verified_tmdb", movie: [4, 3, 40], tv: [1, 0, 15] },
-  tod: { id: 1826, accessType: "verified_tmdb", movie: [3, 2, 30], tv: [2, 0, 10] },
-  tabii: { id: 2235, accessType: "limited_curated", movie: [2, 0, 1], tv: [2, 0, 1] },
+  netflix: { id: 8, movie: [6, 4, 150], tv: [5, 3, 100] },
+  prime: { id: 119, movie: [4, 3, 100], tv: [3, 2, 60] },
+  disney: { id: 337, movie: [5, 3, 120], tv: [4, 2, 60] },
+  max: { id: 1899, movie: [4, 3, 100], tv: [3, 2, 60] },
+  mubi: { id: 11, movie: [4, 3, 40], tv: [1, 0, 15] },
+  tod: { id: 1826, movie: [3, 2, 30], tv: [2, 0, 10] },
+  tabii: { id: 2235, movie: [2, 0, 1], tv: [2, 0, 1] },
 };
 const NETWORK_SEEDS = {
   gain: { name: /gain/i, ids: [125412, 115597, 136718, 122632] },
@@ -165,14 +166,28 @@ function findTurkishOverview(detail) {
   return (turkish.find(translation => translation.iso_3166_1 === "TR") ?? turkish[0])?.data.overview;
 }
 
-function flatrateMeta(platform) {
-  return { source: "tmdb_flatrate", accessType: TR_PROVIDERS[platform].accessType, verifiedAt: TODAY };
+function providerSnapshot(watch, previousMeta, candidates) {
+  if (!watch?.results) return { providerMeta: { ...candidates, ...previousMeta }, providers: null };
+
+  const retained = Object.entries(previousMeta).filter(([, meta]) =>
+    meta.source === "manual_verified" || meta.source === CANDIDATE.source);
+  const providerMeta = { ...candidates, ...Object.fromEntries(retained) };
+  const flatrateIds = new Set((watch.results.TR?.flatrate ?? []).map(provider => provider.provider_id));
+  const providers = Object.keys(TR_PROVIDERS).filter(platform => flatrateIds.has(TR_PROVIDERS[platform].id)).sort();
+  for (const platform of providers) {
+    if (providerMeta[platform]?.source === "manual_verified") continue;
+    const titleUrl = previousMeta[platform]?.titleUrl;
+    providerMeta[platform] = {
+      source: "tmdb_watch_providers", accessType: "flatrate", verifiedAt: TODAY,
+      ...(titleUrl ? { titleUrl } : {}),
+    };
+  }
+  return { providerMeta, providers };
 }
 
 function collectDiscovery(discovered, jobs, pages) {
   for (const [index, page] of pages.entries()) {
     const { platform, mediaType, network, params } = jobs[index];
-    const meta = network ? CANDIDATE : flatrateMeta(platform);
     for (const item of page.results ?? []) {
       const minRating = network || (platform === "tabii" && item.original_language === "tr") ? 0 : 5.2;
       if (!hasPoster(item.poster_path) || !hasOverview(item.overview) || !(item.vote_average >= minRating)) continue;
@@ -183,31 +198,9 @@ function collectDiscovery(discovered, jobs, pages) {
         entry = { mediaType, item, providerMeta: {} };
         discovered.set(key, entry);
       }
-      // A Turkish network affiliation can't replace a TR flatrate listing.
-      if (!entry.providerMeta[platform] || !network) entry.providerMeta[platform] = meta;
+      if (network) entry.providerMeta[platform] = CANDIDATE;
     }
   }
-}
-
-function providerPatch(row, { providerMeta: additions }) {
-  const providers = new Set(row.tr_flatrate_providers);
-  const providerMeta = { ...row.provider_meta };
-  let changed = false;
-  for (const [platform, meta] of Object.entries(additions)) {
-    const previous = providerMeta[platform];
-    if (!providers.has(platform)) {
-      providers.add(platform);
-      changed = true;
-    }
-    if (!previous || (previous.source === CANDIDATE.source && meta.source === "tmdb_flatrate")) {
-      providerMeta[platform] = { ...previous, ...meta };
-      changed = true;
-    }
-  }
-  return changed ? {
-    tr_flatrate_providers: [...providers].sort(),
-    provider_meta: Object.fromEntries(Object.entries(providerMeta).sort(([a], [b]) => a.localeCompare(b))),
-  } : null;
 }
 
 async function updateProviders(changes) {
@@ -294,34 +287,42 @@ async function main() {
   const discovered = new Map();
   collectDiscovery(discovered, jobs, pages);
 
-  const changes = [];
   const newEntries = [...discovered].filter(([key]) => !existingByKey.has(key)).map(([, entry]) => entry);
-  for (const row of existing) {
+  const changes = (await mapConcurrent(existing, async row => {
     const entry = discovered.get(mediaKey(row.media_type, row.tmdb_id));
-    const patch = entry ? providerPatch(row, entry) ?? {} : {};
+    let watch;
+    try {
+      watch = await tmdb(`${row.media_type}/${row.tmdb_id}/watch/providers`, {}, { allowMissing: true });
+    } catch (err) {
+      console.warn(`Platform verisi yenilenemedi (${row.media_type}/${row.tmdb_id}):`, err.message);
+    }
+    const { providerMeta, providers } = providerSnapshot(watch, row.provider_meta ?? {}, entry?.providerMeta ?? {});
+    const nextProviders = providers ?? row.tr_flatrate_providers.filter(platform => providerMeta[platform]?.source !== CANDIDATE.source);
+    const patch = {};
+    if (!isDeepStrictEqual(nextProviders, row.tr_flatrate_providers)) patch.tr_flatrate_providers = nextProviders;
+    if (!isDeepStrictEqual(providerMeta, row.provider_meta)) patch.provider_meta = providerMeta;
     const average = entry?.item.vote_average ?? row.vote_average;
     const votes = entry?.item.vote_count ?? row.vote_count;
     if (average !== row.vote_average || votes !== row.vote_count) {
       Object.assign(patch, { vote_average: average, vote_count: votes });
     }
-    const tags = moodsFromGenres(row.normalized_genres ?? [], row.media_type, row.tmdb_id, average, votes);
-    if (JSON.stringify(tags) !== JSON.stringify(row.mood_tags)) patch.mood_tags = tags;
-    if (Object.keys(patch).length) changes.push({ id: row.id, patch });
-  }
+    const tags = moodsFromGenres(row.normalized_genres ?? [], row.media_type, row.tmdb_id);
+    if (!isDeepStrictEqual(tags, row.mood_tags)) patch.mood_tags = tags;
+    return Object.keys(patch).length ? { id: row.id, patch } : null;
+  })).filter(Boolean);
   await updateProviders(changes);
   console.log(`Keşif: ${jobs.length} sorgu, ${discovered.size} aday, ${newEntries.length} yeni aday.`);
 
   let newlyUpserted = 0;
   let rejectedDetails = 0;
   for (const batch of batches(newEntries)) {
-    const details = await mapConcurrent(batch, async ({ mediaType, item, providerMeta }, index) => {
-      const candidateTabii = providerMeta.tabii?.source === CANDIDATE.source;
+    const details = await mapConcurrent(batch, async ({ mediaType, item, providerMeta: candidates }) => {
       let detail = null;
       try {
         detail = await tmdb(`${mediaType}/${item.id}`, {
           ...DETAIL_PARAMS,
           // A localized discovery result alone doesn't prove a Turkish translation exists.
-          append_to_response: candidateTabii ? "videos,translations,watch/providers" : "videos,translations",
+          append_to_response: "videos,translations,watch/providers",
         }, { allowMissing: true });
       } catch (err) {
         console.warn(`Detay atlandı (${mediaType}/${item.id}):`, err.message);
@@ -330,9 +331,8 @@ async function main() {
       const overview = detail && findTurkishOverview(detail);
       if (!overview) return null;
 
-      if (candidateTabii && detail["watch/providers"]?.results?.TR?.flatrate?.some(
-        provider => provider.provider_id === TR_PROVIDERS.tabii.id,
-      )) providerMeta.tabii = flatrateMeta("tabii");
+      const { providerMeta, providers } = providerSnapshot(detail["watch/providers"], {}, candidates);
+      if (!providers || (!providers.length && !Object.keys(providerMeta).length)) return null;
 
       const genreIds = item.genre_ids ?? [];
       const genres = genreIds.map(id => GENRE_TR[id]).filter(Boolean);
@@ -351,8 +351,8 @@ async function main() {
         vote_count: item.vote_count ?? 0,
         original_language: item.original_language || null,
         normalized_genres: genres.length ? genres : ["Dram"],
-        mood_tags: moodsFromGenres(genres, mediaType, item.id, item.vote_average, item.vote_count),
-        tr_flatrate_providers: Object.keys(providerMeta).sort(),
+        mood_tags: moodsFromGenres(genres, mediaType, item.id),
+        tr_flatrate_providers: providers,
         provider_meta: providerMeta,
         poster_theme: THEMES[Math.abs(item.id) % THEMES.length],
         trailer_yt_key: trailerKey(detail.videos),

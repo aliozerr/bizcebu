@@ -29,7 +29,11 @@ export const schemas = {
   patch: z.object({ deckSize: deckSizeSchema, avatarId: avatarEnum, nickname: nickname.optional(), selectedProviders: providers.optional(), preferredFormat: format.optional(), preferShortRuntime: z.boolean().optional() }).strict(),
   create: preferences.extend({ maxMembers: z.number().int().min(2).max(6).optional(), avatarId: avatarEnum, nickname: nickname.optional(), pairSpaceId: z.string().uuid().nullable().optional() }).strict(),
   join: z.object({ avatarId: avatarEnum, nickname: nickname.optional(), selectedProviders: providers.optional() }).strict(),
-  round: preferences.partial().extend({ expectedRound: z.number().int().min(1).max(32767).optional() }).strict(),
+  finalize: z.object({}).strict(),
+  round: preferences.partial().extend({
+    expectedRound: z.number().int().min(1).max(32767).optional(),
+    force: z.boolean().optional()
+  }).strict(),
   swipe: z.union([singleSwipe, z.object({ ops: z.array(singleSwipe).min(1).max(30) }).strict()]),
   shortlist: z.object({ matchId: z.string().uuid(), shortlisted: z.boolean().optional(), watchedTogether: z.boolean().optional() }).strict()
 };
@@ -44,14 +48,15 @@ type Room = {
   last_activity_at: string; expires_at: string; ordered_deck_ids: number[]
 };
 type Member = { room_id: string; guest_id: string; display_name: string; role: "host" | "guest"; joined_at: string };
-type Vote = { room_id: string; guest_id: string; round_number: number; media_id: number; decision: SwipeDecision };
-type History = { guest_id: string; media_id: number; source_room_id: string; source_round: number };
+type Vote = { room_id: string; guest_id: string; round_number: number; media_id: number; decision: SwipeDecision; swiped_at?: string };
+type History = { guest_id: string; media_id: number; source_room_id: string; source_round: number; status?: "watched" | "dismissed_forever" };
 type Match = {
   id: string; room_id: string | null; pair_space_id: string | null; round_number: number; media_id: number; voter_count: number; total_members: number;
   matched_at: string; is_shortlisted: boolean; is_watched_together: boolean
 };
 type State = { profiles: Profile[]; spaces: Space[]; rooms: Room[]; members: Member[]; swipes: Vote[]; history: History[]; matches: Match[] };
 const day = 86_400_000;
+const staleAfter = 6 * 3600000;
 const pairLabelSep = "\u001F";
 function parseIdentity(raw?: string | null) {
   const value = raw ?? "";
@@ -105,6 +110,10 @@ const messages: Record<string, [number, string]> = {
   room_missing: [404, "Salon bulunamadı veya süresi doldu."], match_missing: [404, "Ortak seçim bulunamadı."],
   members_only: [403, "Bu işlem salon üyelerine açık."],
   room_full: [409, "Salon dolu."], invalid_group_size: [409, "Kişi sayısı bu grubun üye sayısını aşamaz."], old_round: [409, "Yeni bir tur başladı."],
+  round_in_progress: [409, "Diğer üyeler hâlâ seçim yapıyor."],
+  need_two_members: [409, "Başlamak için en az 2 kişi katılmalı."],
+  empty_deck: [400, "Bu filtrelerle uygun yapım bulunamadı. Modu kaldırıp veya platform ekleyip tekrar dene."],
+  finalize_unavailable: [503, "Bu işlem veritabanı güncellemesinden sonra kullanılabilir."],
   unavailable_card: [409, "Bu kart destede bulunmuyor."], vote_conflict: [409, "Önce mevcut oyu geri alın."]
 };
 export class StoreError extends Error {
@@ -148,76 +157,75 @@ export async function localCookieKey() {
   return key;
 }
 
-function orderDeck(s: State, r: Room, ids: number[], itemsById: ReadonlyMap<number, CatalogItem>) {
-  const firstMatchedRound = new Map<number, number>();
-  for (const match of s.matches) {
-    const round = match.room_id === r.id ? match.round_number
-      : r.pair_space_id && match.pair_space_id === r.pair_space_id ? 0 : Infinity;
-    const previous = firstMatchedRound.get(match.media_id) ?? Infinity;
-    if (round < previous) firstMatchedRound.set(match.media_id, round);
-  }
-
-  const candidates = ids.map(id => {
-    const rating = itemsById.get(id)?.voteAverage ?? 0;
-    return { id, weight: rating >= 7.4 ? 0.55 : rating >= 6.6 ? 0.8 : 1.15 };
-  });
-  function rank({ id, weight }: typeof candidates[number], round: number) {
-    const hash = createHash("sha256").update(`${r.id}:${round}:${id}`).digest("hex");
-    const score = ((Number.parseInt(hash.slice(0, 8), 16) + 1) / 2 ** 32) * weight;
-    return { id, tier: Number((firstMatchedRound.get(id) ?? Infinity) < round), hash, score };
-  }
-  function compare(a: ReturnType<typeof rank>, b: ReturnType<typeof rank>) {
-    return a.tier - b.tier || a.score - b.score || a.hash.localeCompare(b.hash) || a.id - b.id;
-  }
-
-  function openedRound(id: number, round: number) {
-    let invert = false;
-    while (round >= 1) {
-      let first: ReturnType<typeof rank> | undefined;
-      let second: ReturnType<typeof rank> | undefined;
-      for (const candidate of candidates) {
-        const entry = rank(candidate, round);
-        if (entry.tier !== 0) continue;
-        if (!first || compare(entry, first) < 0) [first, second] = [entry, first];
-        else if (!second || compare(entry, second) < 0) second = entry;
-      }
-      if (id === first?.id) {
-        if (round === 1 || !second) return !invert;
-        // The first-ranked card opened this round only if it did not open the preceding round.
-        invert = !invert;
-      } else if (first && id === second?.id && round > 1) {
-        // The runner-up opened this round only if the first-ranked card just opened the preceding round.
-        id = first.id;
-      } else return invert;
-      round--;
-    }
-    return invert;
-  }
-
-  const ranked = candidates.map(candidate => rank(candidate, r.current_round)).sort(compare);
-  const [first, second] = ranked;
-  if (r.current_round > 1 && first?.tier === 0 && second?.tier === 0 && openedRound(first.id, r.current_round - 1)) {
-    [ranked[0], ranked[1]] = [second, first];
-  }
-  return ranked.map(({ id }) => id);
+function deckHash(r: Room, id: number) {
+  return createHash("sha256").update(`${r.id}:${r.current_round}:${id}`).digest("hex");
 }
 
-function deckIds(r: Room) {
-  return catalog.filter(c => (r.media_format === "both" || c.mediaType === r.media_format) &&
-    c.providers.some(id => r.selected_providers.includes(id)) && (!r.selected_mood || c.moodTags.includes(r.selected_mood)) &&
-    (!r.prefer_short_runtime || c.runtimeMinutes < 100)).map(c => c.id);
+function roundDeckIds(r: Room) {
+  const { deckSize } = decodeProviders(r.selected_providers);
+  // Older databases stored unsorted candidate lists. Rank just those lists with a fixed seed.
+  if (r.ordered_deck_ids.length <= deckSize) return r.ordered_deck_ids;
+  return r.ordered_deck_ids.map(id => ({ id, hash: deckHash(r, id) }))
+    .sort((a, b) => a.hash.localeCompare(b.hash) || a.id - b.id)
+    .slice(0, deckSize).map(({ id }) => id);
 }
 
-function roomWatched(s: State, r: Room) {
+function buildDeck(s: State, r: Room, previousFirst?: number) {
+  const spaceId = r.invited_space_id ?? r.pair_space_id;
   const members = new Set(s.members.filter(m => m.room_id === r.id).map(m => m.guest_id));
-  return new Set([...s.history.filter(h => members.has(h.guest_id)).map(h => h.media_id),
-  ...s.matches.filter(m => m.pair_space_id && m.pair_space_id === r.pair_space_id && m.is_watched_together).map(m => m.media_id)]);
+  const excluded = new Set(s.history.filter(h => members.has(h.guest_id)).map(h => h.media_id));
+  const matched = new Set<number>();
+  for (const match of s.matches) {
+    if (spaceId && match.pair_space_id === spaceId && match.is_watched_together) excluded.add(match.media_id);
+    if ((match.room_id === r.id && match.round_number < r.current_round) ||
+        (spaceId && match.pair_space_id === spaceId)) matched.add(match.media_id);
+  }
+
+  const ranked = catalog.filter(c => (r.media_format === "both" || c.mediaType === r.media_format) &&
+    c.providers.some(id => r.selected_providers.includes(id)) && (!r.selected_mood || c.moodTags.includes(r.selected_mood)) &&
+    (!r.prefer_short_runtime || c.runtimeMinutes < 100) && !excluded.has(c.id)).map(c => {
+    const hash = deckHash(r, c.id);
+    const weight = c.voteAverage >= 7.4 ? 55 : c.voteAverage >= 6.6 ? 80 : 115;
+    return { id: c.id, matched: matched.has(c.id), hash, score: (Number.parseInt(hash.slice(0, 8), 16) + 1) * weight };
+  }).sort((a, b) => Number(a.matched) - Number(b.matched) || a.score - b.score || a.hash.localeCompare(b.hash) || a.id - b.id);
+  if (ranked[0]?.id === previousFirst && ranked[1] && !ranked[1].matched) {
+    [ranked[0], ranked[1]] = [ranked[1], ranked[0]];
+  }
+  return ranked.slice(0, decodeProviders(r.selected_providers).deckSize).map(({ id }) => id);
+}
+
+function createMatch(s: State, r: Room, mediaId: number, count: number, memberCount: number, now: string) {
+  const match: Match = {
+    id: randomUUID(), room_id: r.id, pair_space_id: r.pair_space_id, round_number: r.current_round,
+    media_id: mediaId, voter_count: count, total_members: memberCount,
+    matched_at: now, is_shortlisted: false, is_watched_together: false
+  };
+  s.matches.unshift(match);
+  return match.id;
+}
+
+function linkSpace(s: State, r: Room, members: Member[], now: string) {
+  const ids = members.map(member => member.guest_id).sort();
+  const key = ids.length > 2 ? "g:" + createHash("md5").update(ids.join(":")).digest("hex") : ids.join(":");
+  const label = members.map(member => member.display_name).join(pairLabelSep);
+  let pair = s.spaces.find(p => p.cohort_key === key);
+  if (!pair) {
+    pair = { id: randomUUID(), cohort_key: key, member_guest_ids: ids, display_label: label, last_room_code: r.code, total_sessions: 0, last_active_at: now };
+    s.spaces.push(pair);
+  }
+  pair.total_sessions++;
+  pair.display_label = label;
+  r.pair_space_id = pair.id;
+}
+
+function inRound(r: Room, entry: Vote | Match) {
+  return entry.room_id === r.id && entry.round_number === r.current_round;
 }
 
 function vote(s: State, r: Room, g: string, b: Swipe, now: string) {
   if (b.roundNumber !== r.current_round) fail("old_round");
   const media = b.mediaId;
-  const sameCard = (v: Match | Vote) => v.room_id === r.id && v.round_number === r.current_round && v.media_id === media;
+  const sameCard = (v: Match | Vote) => inRound(r, v) && v.media_id === media;
   const prior = s.swipes.find(v => sameCard(v) && v.guest_id === g);
   if (prior && prior.decision !== b.decision) fail("vote_conflict");
   if (b.undo) {
@@ -229,16 +237,14 @@ function vote(s: State, r: Room, g: string, b: Swipe, now: string) {
     return null;
   }
   if (!prior) {
-    if (!r.ordered_deck_ids.includes(media) || roomWatched(s, r).has(media)) fail("unavailable_card");
-    s.swipes.push({ room_id: r.id, guest_id: g, round_number: r.current_round, media_id: media, decision: b.decision });
-    if (b.decision === "watched") s.history.push({ guest_id: g, media_id: media, source_room_id: r.id, source_round: r.current_round });
-    if (b.decision === "like") {
+    if (!roundDeckIds(r).includes(media)) fail("unavailable_card");
+    s.swipes.push({ room_id: r.id, guest_id: g, round_number: r.current_round, media_id: media, decision: b.decision, swiped_at: now });
+    if (b.decision === "watched" && !s.history.some(h => h.guest_id === g && h.media_id === media)) {
+      s.history.push({ guest_id: g, media_id: media, source_room_id: r.id, source_round: r.current_round });
+    }
+    if (b.decision === "like" && !s.matches.some(m => inRound(r, m))) {
       const count = s.swipes.filter(v => sameCard(v) && v.decision === "like").length;
-      if (count >= r.match_threshold) s.matches.unshift({
-        id: randomUUID(), room_id: r.id, pair_space_id: r.pair_space_id, round_number: r.current_round,
-        media_id: media, voter_count: count, total_members: s.members.filter(m => m.room_id === r.id).length,
-        matched_at: now, is_shortlisted: false, is_watched_together: false
-      });
+      if (count >= r.match_threshold) return createMatch(s, r, media, count, s.members.filter(m => m.room_id === r.id).length, now);
     }
   }
   return s.matches.find(sameCard)?.id ?? null;
@@ -290,7 +296,8 @@ function localCommand(s: State, g: string, a: Action, code: string, settings: Bo
     };
     s.rooms.push(r);
     s.members.push({ room_id: r.id, guest_id: g, display_name: profile.nickname || "Kurucu", role: "host", joined_at: now });
-    r.ordered_deck_ids = deckIds(r);
+    r.ordered_deck_ids = buildDeck(s, r);
+    if (!r.ordered_deck_ids.length) fail("empty_deck");
   }
   const room = r ?? fail("room_missing");
   const members = s.members.filter(m => m.room_id === room.id);
@@ -302,42 +309,62 @@ function localCommand(s: State, g: string, a: Action, code: string, settings: Bo
     const name = profile.nickname || "Konuk";
     const joined: Member = { room_id: room.id, guest_id: g, role: "guest", display_name: name, joined_at: now };
     s.members.push(joined);
-    const allMembers = [...members, joined];
-    if (allMembers.length === maxMembers) {
-      const ids = allMembers.map(member => member.guest_id).sort();
-      const key = ids.length > 2 ? "g:" + createHash("md5").update(ids.join(":")).digest("hex") : ids.join(":");
-      const label = allMembers.map(member => member.display_name).join(pairLabelSep);
-      let pair = s.spaces.find(p => p.cohort_key === key);
-      if (!pair) {
-        pair = { id: randomUUID(), cohort_key: key, member_guest_ids: ids, display_label: label, last_room_code: code, total_sessions: 0, last_active_at: now };
-        s.spaces.push(pair);
-      }
-      pair.total_sessions++;
-      pair.display_label = label;
-      room.pair_space_id = pair.id;
-    }
+    if (members.length + 1 === maxMembers) linkSpace(s, room, [...members, joined], now);
   } else if (!self && a !== "read") fail("members_only");
-  if (a === "round") {
-    const sameSettings =
-      (b.selectedProviders === undefined || (b.selectedProviders.length === room.selected_providers.length && b.selectedProviders.every((p, i) => p === room.selected_providers[i]))) &&
-      (b.selectedMood === undefined || b.selectedMood === room.selected_mood) &&
-      (b.mediaFormat === undefined || b.mediaFormat === room.media_format) &&
-      (b.preferShortRuntime === undefined || b.preferShortRuntime === room.prefer_short_runtime);
-    const recentEmptyRound = b.expectedRound === undefined &&
-      room.current_round > 1 &&
-      sameSettings &&
-      !s.swipes.some(v => v.room_id === room.id && v.round_number === room.current_round) &&
-      Date.now() - Date.parse(room.last_activity_at) < 3000;
-    if (b.expectedRound !== undefined && b.expectedRound > room.current_round) fail("old_round");
-    if ((b.expectedRound === undefined || b.expectedRound === room.current_round) && !recentEmptyRound) {
-      if (room.current_round >= 32767) fail("old_round");
-      room.current_round++;
-      room.selected_providers = b.selectedProviders ?? room.selected_providers;
-      room.selected_mood = b.selectedMood === undefined ? room.selected_mood : b.selectedMood;
-      room.media_format = b.mediaFormat ?? room.media_format;
-      room.prefer_short_runtime = b.preferShortRuntime ?? room.prefer_short_runtime;
-      room.ordered_deck_ids = deckIds(room);
+  const snapshot = () => projectResponse(s, profile, room, catalog, "local-dev", a, matchedId);
+
+  if (a === "finalize") {
+    if (self?.role !== "host") fail("members_only");
+    if (members.length < 2) fail("need_two_members");
+    if (members.length >= (room.max_members ?? 2)) return snapshot();
+    room.max_members = room.match_threshold = members.length;
+    linkSpace(s, room, members, now);
+    room.invited_space_id = room.pair_space_id;
+    if (!s.matches.some(m => inRound(room, m))) {
+      const likes = s.swipes.filter(v => inRound(room, v) && v.decision === "like" &&
+        members.some(m => m.guest_id === v.guest_id));
+      const unanimous = roundDeckIds(room).flatMap(id => {
+        const votes = likes.filter(v => v.media_id === id);
+        if (votes.length < members.length) return [];
+        const completedAt = votes.reduce((latest, v) => latest > (v.swiped_at ?? "") ? latest : v.swiped_at ?? "", "");
+        return [{ id, completedAt }];
+      }).sort((a, b) => a.completedAt.localeCompare(b.completedAt));
+      if (unanimous[0]) matchedId = createMatch(s, room, unanimous[0].id, members.length, members.length, now);
     }
+  }
+  if (a === "round") {
+    if (b.expectedRound !== undefined && b.expectedRound > room.current_round) fail("old_round");
+    if (b.expectedRound !== undefined && b.expectedRound < room.current_round) return snapshot();
+
+    const votes = s.swipes.filter(v => inRound(room, v));
+    const deck = roundDeckIds(room).filter(id => catalog.some(c => c.id === id));
+    const deckSet = new Set(deck);
+    const handledCount = (guestId: string) => new Set([
+      ...votes.filter(v => v.guest_id === guestId && deckSet.has(v.media_id)).map(v => v.media_id),
+      ...s.history.filter(h => h.guest_id === guestId && h.status !== "dismissed_forever" && deckSet.has(h.media_id)).map(h => h.media_id),
+    ]).size;
+    const allFinished = members.length >= (room.max_members ?? 2) &&
+      members.every(m => handledCount(m.guest_id) >= deck.length);
+    if (!s.matches.some(m => inRound(room, m)) && Date.now() - Date.parse(room.last_activity_at) <= staleAfter &&
+        !allFinished && !(self?.role === "host" && b.force === true)) fail("round_in_progress");
+    if (room.current_round >= 32767) fail("old_round");
+
+    const nextRoom: Room = {
+      ...room,
+      current_round: room.current_round + 1,
+      selected_providers: b.selectedProviders ?? room.selected_providers,
+      selected_mood: b.selectedMood === undefined ? room.selected_mood : b.selectedMood,
+      media_format: b.mediaFormat ?? room.media_format,
+      prefer_short_runtime: b.preferShortRuntime ?? room.prefer_short_runtime,
+    };
+    const nextDeck = buildDeck(s, nextRoom, deck[0]);
+    if (nextDeck.length === 0) fail("empty_deck");
+    room.current_round = nextRoom.current_round;
+    room.selected_providers = nextRoom.selected_providers;
+    room.selected_mood = nextRoom.selected_mood;
+    room.media_format = nextRoom.media_format;
+    room.prefer_short_runtime = nextRoom.prefer_short_runtime;
+    room.ordered_deck_ids = nextDeck;
   }
   if (a === "swipe") {
     const matchedIds = new Set<string>();
@@ -352,13 +379,13 @@ function localCommand(s: State, g: string, a: Action, code: string, settings: Bo
     m.is_shortlisted = b.shortlisted ?? (b.watchedTogether === undefined || m.is_shortlisted);
     m.is_watched_together = b.watchedTogether ?? m.is_watched_together;
   }
-  if (self || a === "join") room.expires_at = expiry;
+  if ((self || a === "join") && (a !== "read" || Date.parse(room.expires_at) < Date.now() + 89 * day)) room.expires_at = expiry;
   if (a !== "read") {
     room.last_activity_at = now;
     const pair = s.spaces.find(p => p.id === room.pair_space_id);
     if (pair) { pair.last_active_at = now; pair.last_room_code = code; }
   }
-  return projectResponse(s, profile, room, catalog, "local-dev", a, matchedId);
+  return snapshot();
 }
 
 function projectProfile(s: State, p: Profile): GuestProfile {
@@ -388,33 +415,41 @@ function projectResponse(s: State, p: Profile, r: Room, items: CatalogItem[], st
       id: m.id, roomId: m.room_id, pairSpaceId: m.pair_space_id, roundNumber: m.round_number, media: byId.get(m.media_id)!,
       matchedAt: m.matched_at, voterCount: m.voter_count, totalMembers: m.total_members, isShortlisted: m.is_shortlisted, isWatchedTogether: m.is_watched_together
     })) : [];
-  const watched = self ? roomWatched(s, r) : new Set<number>();
-  const orderedIds = self ? orderDeck(s, r, r.ordered_deck_ids.filter(id => byId.has(id) && !watched.has(id)), byId) : [];
-  const swipedSet = new Set(mine.map(v => v.media_id));
+  const watched = new Set(s.history.filter(h => h.guest_id === p.guest_id && h.status !== "dismissed_forever").map(h => h.media_id));
   const { selectedProviders, deckSize } = decodeProviders(r.selected_providers);
   const identity = parseIdentity(p.nickname);
-  const baseSlice = orderedIds.slice(0, deckSize);
-  const baseSet = new Set(baseSlice);
-  const extraSwiped = [...swipedSet].filter(id => !watched.has(id) && !baseSet.has(id) && byId.has(id));
-  const roundIds = [...baseSlice.slice(0, Math.max(0, deckSize - extraSwiped.length)), ...extraSwiped.slice(0, deckSize)];
-  const activeMatch = matches.find(m => m.roomId === r.id && m.roundNumber === r.current_round) ?? null;
+  const fullRoundIds = roundDeckIds(r);
+  const deckCount = fullRoundIds.filter(id => byId.has(id)).length;
+  const roundIds = self ? fullRoundIds : [];
+  const deckItems = roundIds.flatMap(id => byId.get(id) ?? []);
+  const deckSet = new Set(deckItems.map(c => c.id));
+  const activeMatch = matches.filter(m => m.roomId === r.id && m.roundNumber === r.current_round)
+    .sort((a, b) => Date.parse(a.matchedAt) - Date.parse(b.matchedAt) ||
+      (a.matchedAt < b.matchedAt ? -1 : a.matchedAt > b.matchedAt ? 1 : a.id.localeCompare(b.id)))[0] ?? null;
   const room: RoomSnapshot = {
     id: self ? r.id : r.code, code: r.code, pairSpaceId: pair?.id ?? null, pairLabel: pair ? parsePairLabel(pair.display_label).displayLabel : null,
-    pairHistoryLinkedCount: matches.filter(m => m.roomId !== r.id).length, mediaFormat: r.media_format, selectedProviders, deckSize,
+    pairHistoryLinkedCount: matches.filter(m => m.roomId !== r.id).length, mediaFormat: r.media_format, selectedProviders, deckSize, deckCount,
     selectedMood: r.selected_mood, preferShortRuntime: r.prefer_short_runtime, maxMembers: r.max_members ?? r.match_threshold ?? 2, matchThreshold: r.match_threshold, currentRound: r.current_round,
-    isStaleForNewRound: Date.now() - Date.parse(r.last_activity_at) > 6 * 3600000, selfRole: self?.role ?? "visitor", selfGuestId: p.guest_id,
-    selfNickname: identity.displayName || null, selfAvatarId: identity.avatarId, members: members.map((m, i) => ({
-      guestId: self ? m.guest_id : `${m.role}-${i}`, role: m.role, joinedAt: m.joined_at, avatarId: parseIdentity(m.display_name).avatarId,
-      displayName: parseIdentity(m.display_name).displayName || (m.role === "host" ? "Kurucu" : "Konuk"),
-      isSelf: m === self, swipedCount: votes.filter(v => v.guest_id === m.guest_id).length
-    })),
-    deck: Array.from(roundIds).flatMap(id => byId.get(id) ?? []),
-    mySwipedIds: [...swipedSet], myLikedIds: mine.filter(v => v.decision === "like").map(v => v.media_id), watchedMediaIds: [...watched],
+    isStaleForNewRound: Date.now() - Date.parse(r.last_activity_at) > staleAfter, selfRole: self?.role ?? "visitor", selfGuestId: p.guest_id,
+    selfNickname: identity.displayName || null, selfAvatarId: identity.avatarId, members: members.map((m, i) => {
+      const handledCount = (m as Member & { handled_count?: number }).handled_count;
+      const computedCount = self ? new Set([
+        ...votes.filter(v => v.guest_id === m.guest_id && deckSet.has(v.media_id)).map(v => v.media_id),
+        ...s.history.filter(h => h.guest_id === m.guest_id && h.status !== "dismissed_forever" && deckSet.has(h.media_id)).map(h => h.media_id),
+      ]).size : 0;
+      return {
+        guestId: self ? m.guest_id : `${m.role}-${i}`, role: m.role, joinedAt: m.joined_at, avatarId: parseIdentity(m.display_name).avatarId,
+        displayName: parseIdentity(m.display_name).displayName || (m.role === "host" ? "Kurucu" : "Konuk"),
+        isSelf: m === self, swipedCount: typeof handledCount === "number" ? handledCount : computedCount
+      };
+    }),
+    deck: deckItems,
+    mySwipedIds: mine.map(v => v.media_id), myLikedIds: mine.filter(v => v.decision === "like").map(v => v.media_id), watchedMediaIds: [...watched],
     activeMatch,
     shortlist: matches.filter(m => m.isShortlisted), previousMatches: matches.filter(m => m.id !== activeMatch?.id),
     lastActivityAt: r.last_activity_at, storageMode
   };
-  return a === "swipe" ? { room, matched: matches.find(m => m.id === matchedId) ?? null } : { room };
+  return a === "swipe" || a === "finalize" ? { room, matched: activeMatch?.id === matchedId ? activeMatch : null } : { room };
 }
 
 type CatalogRow = {
@@ -434,35 +469,17 @@ function fromRow(c: CatalogRow): CatalogItem {
 
 type RpcState = State & { matchId: string | null; catalogRows: CatalogRow[] };
 
-async function submitBatch(ops: Swipe[], request: (op: Swipe) => Promise<RpcState>) {
-  if (new Set(ops.map(op => op.mediaId)).size !== ops.length) {
-    // Later operations can undo a match in this batch. Keep the final snapshot.
-    const matchedIds = new Set<string>();
-    let state = await request(ops[0]);
+async function submitLegacyBatch(ops: Swipe[], request: (op: Swipe) => Promise<RpcState>) {
+  const matchedIds = new Set<string>();
+  let state = await request(ops[0]);
+  if (state.matchId) matchedIds.add(state.matchId);
+  for (const op of ops.slice(1)) {
+    state = await request(op);
     if (state.matchId) matchedIds.add(state.matchId);
-    for (const op of ops.slice(1)) {
-      state = await request(op);
-      if (state.matchId) matchedIds.add(state.matchId);
-    }
-    return { ...state, matchId: state.matches.find(match => matchedIds.has(match.id))?.id ?? null };
   }
-
-  const priority = (op: Swipe) => Number(op.decision !== "like" || op.undo === true);
-  const ordered = [...ops].sort((a, b) => priority(a) - priority(b));
-  // Each RPC commits separately. Wait for every write to settle before a client can refresh after an error.
-  const results = await Promise.allSettled(ordered.map(op => request(op)));
-  const states = results.map(result => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
-  const addOnly = ops.every(op => !op.undo);
-  const latest = states.reduce((best, next) => {
-    if (addOnly && next.swipes.length !== best.swipes.length) return next.swipes.length > best.swipes.length ? next : best;
-    if (addOnly && next.history.length !== best.history.length) return next.history.length > best.history.length ? next : best;
-    return next.rooms[0].last_activity_at >= best.rooms[0].last_activity_at ? next : best;
-  });
-  const matchId = states.findLast(s => s.matchId && latest.matches.some(m => m.id === s.matchId))?.matchId ?? null;
-  return { ...latest, matchId };
+  const matchId = state.matches.filter(m => matchedIds.has(m.id))
+    .reduce<Match | null>((first, m) => !first || m.matched_at < first.matched_at ? m : first, null)?.id ?? null;
+  return { ...state, matchId };
 }
 
 const guestWriteLocks = new Map<string, Promise<unknown>>();
@@ -488,6 +505,7 @@ export async function dispatch(
   const body = action === "swipe" ? schemas.swipe.parse(input) : null;
   const ops = body ? ("ops" in body ? body.ops : [body]) : [];
   const settings: Body = action === "swipe" ? {} : schemas[action].parse(input);
+  if (action === "join") delete settings.selectedProviders;
   code = action === "create" ? newCode() : code.toUpperCase();
   if (!["create", "profile", "patch"].includes(action) && !/^[A-HJ-NP-Z2-9]{6}$/.test(code)) fail("room_missing");
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -497,11 +515,22 @@ export async function dispatch(
     realtime: { timeout: 1500, disconnectOnEmptyChannelsAfterMs: 0 },
   });
 
-  async function requestState(payload: ReturnType<typeof wireSettings> | Swipe | Record<string, never>, command: Action = action): Promise<RpcState> {
+  async function requestState(payload: ReturnType<typeof wireSettings> | Swipe | { ops: Swipe[] } | Record<string, never>, command: Action = action): Promise<RpcState> {
     for (let attempt = 0; ; attempt++) {
       const { data, error } = await db.rpc("bizcebu_request", { p_guest: guest, p_action: command, p_code: command === "profile" ? null : code || null, p_body: payload });
       if (!error) return data as RpcState;
       if (command === "create" && error.code === "23505" && attempt < 4) { code = newCode(); continue; }
+      if ("ops" in payload && command === "swipe" && (
+        (error.code === "P0001" && error.message === "old_round" && error.details !== "bizcebu_batch") ||
+        (error.code === "23502" && error.message.includes("media_id"))
+      )) return submitLegacyBatch(payload.ops, op => requestState(op));
+      if (command === "finalize" && error.message === "unknown_action") {
+        const state = await requestState({}, "read");
+        if (state.members.find(m => m.guest_id === guest)?.role !== "host") fail("members_only");
+        if (state.members.length < 2) fail("need_two_members");
+        if (state.members.length >= (state.rooms[0].max_members ?? 2)) return state;
+        fail("finalize_unavailable");
+      }
       if (Object.hasOwn(messages, error.message)) fail(error.message);
       throw new Error("Supabase işlem hatası: " + error.code);
     }
@@ -518,7 +547,7 @@ export async function dispatch(
       previousNickname = existing.profiles[0]?.nickname;
     }
     return ops.length > 1
-      ? submitBatch(ops, op => requestState(op))
+      ? requestState({ ops })
       : requestState(ops[0] ?? wireSettings(settings, previous, previousNickname));
   };
   const state = (needsProviders || needsIdentity || action === "patch") ? await withGuestWriteLock(guest, execute) : await execute();
@@ -526,7 +555,7 @@ export async function dispatch(
   const r = state.rooms[0];
   const response = projectResponse(state, state.profiles[0], r, state.catalogRows.map(fromRow), "supabase", action, state.matchId);
   if (action !== "read") {
-    const event = state.matchId ? "match:found" : action === "swipe" ? "swipe:progress" : "deck:reordered";
+    const event = "matched" in response && response.matched ? "match:found" : action === "swipe" ? "swipe:progress" : "deck:reordered";
     const broadcast = async () => {
       const channel = db.channel("bizcebu:" + r.id, { config: { private: false } });
       try {

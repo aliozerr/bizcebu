@@ -9,10 +9,11 @@ export const IMDB_TOP_100_MOVIE_IDS = new Set([
   641, 745, 489, 16869, 500, 62, 687163, 49026, 150540, 862, 808, 9806, 634649, 693134,
   872585, 475557, 299534, 37165, 197, 120467, 426426, 24, 14160, 12, 194,
 ]);
-export const IMDB_TOP_TV_IDS = new Set([
+export const IMDB_TOP_100_TV_IDS = new Set([
   1396, 87108, 1398, 1438, 1399, 60059, 76331, 67070, 100088, 94605, 19885, 2316, 1668,
   66732, 1408, 4613, 246, 60625, 46648, 60574, 70523, 42009, 62560, 63351, 1429,
 ]);
+export { IMDB_TOP_100_TV_IDS as IMDB_TOP_TV_IDS };
 
 const genresByMood: Record<Exclude<MoodId, "imdb_top">, string[]> = {
   hafif: ["Komedi", "Kara komedi", "Romantik komedi"],
@@ -27,14 +28,14 @@ const genresByMood: Record<Exclude<MoodId, "imdb_top">, string[]> = {
   ailece: ["Aile", "Çocuk", "Animasyon"],
 };
 
-export function moodsFromGenres(genres: string[], mediaType?: string, tmdbId?: number, average = 0, votes = 0): MoodId[] {
+export function moodsFromGenres(genres: string[], mediaType?: string, tmdbId?: number, _average = 0, _votes = 0): MoodId[] {
   const moods: MoodId[] = (Object.keys(genresByMood) as (keyof typeof genresByMood)[]).filter(mood =>
     genresByMood[mood].some(genre => genres.includes(genre)));
   const curated = mediaType && tmdbId !== undefined ? curatedSeedMoods.get(`${mediaType}:${tmdbId}`) : undefined;
   if (curated && !moods.includes(curated)) moods.push(curated);
   if (!moods.length) moods.push("dram");
-  const top = tmdbId !== undefined && (mediaType === "tv" ? IMDB_TOP_TV_IDS.has(tmdbId)
-    : mediaType === "movie" && (IMDB_TOP_100_MOVIE_IDS.has(tmdbId) || (average >= 8.1 && votes >= 8000)));
+  const top = tmdbId !== undefined && (mediaType === "tv" ? IMDB_TOP_100_TV_IDS.has(tmdbId)
+    : mediaType === "movie" && IMDB_TOP_100_MOVIE_IDS.has(tmdbId));
   return top ? ["imdb_top", ...moods] : moods;
 }
 
